@@ -15,6 +15,7 @@
 
 import gc
 import numpy as np
+import sys
 import unittest
 import weakref
 
@@ -211,6 +212,14 @@ class DecodeCustomTest(unittest.TestCase):
   def test_setup_exception(self):
     with self.assertRaisesRegex(SetupError, "setup failed"):
       _interpreter({_CUSTOM_TYPE: SetupRaises})
+
+  def test_model_released_after_exception(self):
+    model = _build_model()
+    refcount = sys.getrefcount(model)
+    with self.assertRaises(SetupError):
+      _interpreter({_CUSTOM_TYPE: SetupRaises}, model=model)
+    gc.collect()
+    self.assertEqual(sys.getrefcount(model), refcount)
 
   def test_decode_exception(self):
     interpreter = _interpreter({_CUSTOM_TYPE: DecodeRaises})

@@ -63,9 +63,17 @@ class InterpreterWrapper {
   PyObject* GetTensor(size_t tensor_index, size_t subgraph_index = 0);
 
  private:
+  // Releases a Python object reference.
+  struct PyObjectDeleter {
+    void operator()(PyObject* obj) const { Py_DECREF(obj); }
+  };
+
+  // A reference to the Python model data, whose buffer the interpreter uses
+  // directly. Declared first, so that it is released after every other
+  // member is destroyed, including `interpreter_`.
+  std::unique_ptr<PyObject, PyObjectDeleter> model_;
   tflite::MicroAllocator* allocator_ = nullptr;
   tflite::RecordingMicroAllocator* recording_allocator_ = nullptr;
-  const PyObject* model_;
   std::unique_ptr<uint8_t[]> memory_arena_;
   std::unique_ptr<uint8_t[]> alt_decompression_memory_;
   tflite::MicroContext::AlternateMemoryRegion alt_decompression_region_;
@@ -83,7 +91,7 @@ class InterpreterWrapper {
   std::unique_ptr<PythonDecodeRegistrations> decode_registrations_;
   // Declared last, so that it is destroyed before the members it uses. Being a
   // unique_ptr, it is also deleted if the constructor throws after creating
-  // it. The destructor body deletes it explicitly, before releasing `model_`.
+  // it.
   std::unique_ptr<tflite::MicroInterpreter> interpreter_;
 };
 

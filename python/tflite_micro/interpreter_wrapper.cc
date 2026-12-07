@@ -487,21 +487,19 @@ class PythonDecodeRegistrations {
   std::vector<StatePtr> states_;
 };
 
-InterpreterWrapper::~InterpreterWrapper() {
-  // Destroy the interpreter before calling Py_DECREF(model_). This ensures
-  // that the model is still in scope when MicroGraph::FreeSubgraphs() is
-  // called. Otherwise, a segmentation fault could occur.
-  interpreter_.reset();
-
-  // Undo any references incremented
-  Py_DECREF(model_);
-}
+// The members are destroyed in reverse order of declaration, so `interpreter_`
+// is destroyed first and `model_` is released last. This ensures that the
+// model is still alive when MicroGraph::FreeSubgraphs() is called. Otherwise,
+// a segmentation fault could occur. Defined here, where
+// PythonDecodeRegistrations is complete.
+InterpreterWrapper::~InterpreterWrapper() = default;
 
 InterpreterWrapper::InterpreterWrapper(
     PyObject* model_data, const std::vector<std::string>& registerers_by_name,
     size_t arena_size, int num_resource_variables, InterpreterConfig config,
     size_t alt_decompression_memory_size, PyObject* decode_custom_registrations)
-    : memory_arena_(new uint8_t[arena_size]),
+    : model_(Py_NewRef(model_data)),
+      memory_arena_(new uint8_t[arena_size]),
       alt_decompression_memory_(alt_decompression_memory_size > 0
                                     ? new uint8_t[alt_decompression_memory_size]
                                     : nullptr),
@@ -513,12 +511,9 @@ InterpreterWrapper::InterpreterWrapper(
   // them.
   ImportNumpy();
 
-  // `model_data` is used as a raw pointer beyond the scope of this
-  // constructor, so we need to increment the reference count so that Python
-  // doesn't destroy it during the lifetime of this interpreter.
-  Py_INCREF(model_data);
-
-  // Get the input array contained in `model_data` as a byte array
+  // Get the input array contained in `model_data` as a byte array. The
+  // interpreter uses it beyond the scope of this constructor; `model_` keeps
+  // it alive.
   char* buf = nullptr;
   Py_ssize_t length;
   if (ConvertFromPyString(model_data, &buf, &length) == -1 || buf == nullptr) {
@@ -527,7 +522,6 @@ InterpreterWrapper::InterpreterWrapper(
   }
 
   const Model* model = GetModel(buf);
-  model_ = model_data;
 
   // Check if the model has compression metadata but compression is not
   // supported
