@@ -488,13 +488,10 @@ class PythonDecodeRegistrations {
 };
 
 InterpreterWrapper::~InterpreterWrapper() {
-  // We don't use a unique_ptr for the interpreter because we need to call its
-  // destructor before we call Py_DECREF(model_). This ensures that the model
-  // is still in scope when MicroGraph:FreeSubgraphs() is called. Otherwise,
-  // a segmentation fault could occur.
-  if (interpreter_ != nullptr) {
-    delete interpreter_;
-  }
+  // Destroy the interpreter before calling Py_DECREF(model_). This ensures
+  // that the model is still in scope when MicroGraph::FreeSubgraphs() is
+  // called. Otherwise, a segmentation fault could occur.
+  interpreter_.reset();
 
   // Undo any references incremented
   Py_DECREF(model_);
@@ -510,8 +507,6 @@ InterpreterWrapper::InterpreterWrapper(
                                     : nullptr),
       alt_decompression_region_{alt_decompression_memory_.get(),
                                 alt_decompression_memory_size} {
-  interpreter_ = nullptr;
-
   // This must be called before using any PyArray_* APIs. It essentially sets
   // up the lookup table that maps PyArray_* macros to the correct APIs.
   // AllocateTensors() below can call Python DecodeState objects, which use
@@ -569,8 +564,8 @@ InterpreterWrapper::InterpreterWrapper(
     resource_variables_ =
         MicroResourceVariables::Create(allocator_, num_resource_variables);
 
-  interpreter_ = new MicroInterpreter(model, python_ops_resolver_, allocator_,
-                                      resource_variables_);
+  interpreter_ = std::make_unique<MicroInterpreter>(
+      model, python_ops_resolver_, allocator_, resource_variables_);
 
   if (alt_decompression_memory_size > 0) {
     TfLiteStatus status =

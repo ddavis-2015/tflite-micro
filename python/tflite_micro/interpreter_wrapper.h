@@ -79,10 +79,12 @@ class InterpreterWrapper {
   //  2. This owns the C++ DecodeState objects, each of which owns a Python
   //     DecodeState instance. `interpreter_` holds pointers to them, and calls
   //     them on every invocation.
-  // The destructor deletes `interpreter_` in its body, so it is gone before
-  // this member is destroyed.
+  // `interpreter_` is declared after this member, so it is destroyed first.
   std::unique_ptr<PythonDecodeRegistrations> decode_registrations_;
-  tflite::MicroInterpreter* interpreter_;
+  // Declared last, so that it is destroyed before the members it uses. Being a
+  // unique_ptr, it is also deleted if the constructor throws after creating
+  // it. The destructor body deletes it explicitly, before releasing `model_`.
+  std::unique_ptr<tflite::MicroInterpreter> interpreter_;
 };
 
 }  // namespace tflite
