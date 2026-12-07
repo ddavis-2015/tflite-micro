@@ -17,6 +17,7 @@
 import abc
 import enum
 import os
+import warnings
 from tflite_micro.python.tflite_micro import _runtime
 from tflite_micro.tensorflow.lite.micro.python import (
   schema_py_generated as schema_fb,
@@ -76,10 +77,10 @@ class InterpreterConfig(enum.Enum):
   Usage:
 
   default_interpreter = Interpreter(…
-        intrepreter_config=InterpreterConfig.kAllocationRecording)
+        interpreter_config=InterpreterConfig.kAllocationRecording)
 
   preserve_interpreter = Interpreter(…
-        intrepreter_config=InterpreterConfig.kPreserveAllTensors)
+        interpreter_config=InterpreterConfig.kPreserveAllTensors)
   """
 
   kAllocationRecording = 0
@@ -96,6 +97,30 @@ _ENUM_TRANSLATOR = {
     _runtime.PythonInterpreterConfig.kPreserveAllTensors
   ),
 }
+
+
+def _resolve_interpreter_config(interpreter_config, intrepreter_config):
+  """Returns the InterpreterConfig given by either parameter name.
+
+  `intrepreter_config` is the deprecated, misspelled name of
+  `interpreter_config`. Warns if it is given, and raises TypeError if both are.
+  The warning is attributed to the caller of the public method that calls this.
+  """
+  if intrepreter_config is not None:
+    if interpreter_config is not None:
+      raise TypeError(
+        "Pass only interpreter_config; intrepreter_config is its deprecated"
+        " name"
+      )
+    warnings.warn(
+      "intrepreter_config is deprecated; use interpreter_config instead",
+      DeprecationWarning,
+      stacklevel=3,
+    )
+    interpreter_config = intrepreter_config
+  if interpreter_config is None:
+    interpreter_config = InterpreterConfig.kAllocationRecording
+  return interpreter_config
 
 
 class Interpreter(object):
@@ -192,10 +217,16 @@ class Interpreter(object):
     model_data,
     custom_op_registerers,
     arena_size,
-    intrepreter_config=InterpreterConfig.kAllocationRecording,
+    interpreter_config=None,
     alt_decompression_memory_size=0,
     decode_custom_registrations=None,
+    *,
+    intrepreter_config=None,
   ):
+    interpreter_config = _resolve_interpreter_config(
+      interpreter_config, intrepreter_config
+    )
+
     if model_data is None:
       raise ValueError("Model must not be None")
 
@@ -243,7 +274,7 @@ class Interpreter(object):
       custom_op_registerers,
       arena_size,
       num_resource_variables,
-      _ENUM_TRANSLATOR[intrepreter_config],
+      _ENUM_TRANSLATOR[interpreter_config],
       alt_decompression_memory_size,
       decode_custom_registrations,
     )
@@ -254,9 +285,11 @@ class Interpreter(object):
     model_path,
     custom_op_registerers=None,
     arena_size=None,
-    intrepreter_config=InterpreterConfig.kAllocationRecording,
+    interpreter_config=None,
     alt_decompression_memory_size=0,
     decode_custom_registrations=None,
+    *,
+    intrepreter_config=None,
   ):
     """Instantiates a TFLM interpreter from a model .tflite filepath.
 
@@ -266,6 +299,8 @@ class Interpreter(object):
         custom OP registerer
       arena_size: Tensor arena size in bytes. If unused, tensor arena size will
         default to 10 times the model size.
+      interpreter_config: An InterpreterConfig selecting how the interpreter is
+        used. Defaults to InterpreterConfig.kAllocationRecording.
       alt_decompression_memory_size: Size in bytes of alternate decompression
         memory. If non-zero, DECODE operators will use this memory instead of
         the main arena for decompressed tensor outputs.
@@ -273,10 +308,16 @@ class Interpreter(object):
         between Interpreter.DecodeState.kDcmTypeCustomFirst and
         Interpreter.DecodeState.kDcmTypeCustomLast, inclusive) to a subclass
         of Interpreter.DecodeState that decodes tensors of that type.
+      intrepreter_config: Deprecated, misspelled name of interpreter_config.
+        Keyword only; use interpreter_config instead.
 
     Returns:
       An Interpreter instance
     """
+    interpreter_config = _resolve_interpreter_config(
+      interpreter_config, intrepreter_config
+    )
+
     if custom_op_registerers is None:
       custom_op_registerers = []
 
@@ -290,7 +331,7 @@ class Interpreter(object):
       model_data,
       custom_op_registerers,
       arena_size,
-      intrepreter_config,
+      interpreter_config,
       alt_decompression_memory_size,
       decode_custom_registrations,
     )
@@ -301,9 +342,11 @@ class Interpreter(object):
     model_data,
     custom_op_registerers=None,
     arena_size=None,
-    intrepreter_config=InterpreterConfig.kAllocationRecording,
+    interpreter_config=None,
     alt_decompression_memory_size=0,
     decode_custom_registrations=None,
+    *,
+    intrepreter_config=None,
   ):
     """Instantiates a TFLM interpreter from a model in byte array.
 
@@ -313,6 +356,8 @@ class Interpreter(object):
         custom OP registerer
       arena_size: Tensor arena size in bytes. If unused, tensor arena size will
         default to 10 times the model size.
+      interpreter_config: An InterpreterConfig selecting how the interpreter is
+        used. Defaults to InterpreterConfig.kAllocationRecording.
       alt_decompression_memory_size: Size in bytes of alternate decompression
         memory. If non-zero, DECODE operators will use this memory instead of
         the main arena for decompressed tensor outputs.
@@ -320,10 +365,15 @@ class Interpreter(object):
         between Interpreter.DecodeState.kDcmTypeCustomFirst and
         Interpreter.DecodeState.kDcmTypeCustomLast, inclusive) to a subclass
         of Interpreter.DecodeState that decodes tensors of that type.
+      intrepreter_config: Deprecated, misspelled name of interpreter_config.
+        Keyword only; use interpreter_config instead.
 
     Returns:
       An Interpreter instance
     """
+    interpreter_config = _resolve_interpreter_config(
+      interpreter_config, intrepreter_config
+    )
 
     if custom_op_registerers is None:
       custom_op_registerers = []
@@ -332,7 +382,7 @@ class Interpreter(object):
       model_data,
       custom_op_registerers,
       arena_size,
-      intrepreter_config,
+      interpreter_config,
       alt_decompression_memory_size,
       decode_custom_registrations,
     )

@@ -21,6 +21,7 @@
 
 import gc
 import unittest
+import warnings
 import weakref
 
 import numpy as np
@@ -42,7 +43,7 @@ class PeserveAllTensorsTest(unittest.TestCase):
     model_data = add_four_numbers.generate_model(write_file=False)
     tflm_interpreter = runtime.Interpreter.from_bytes(
       model_data,
-      intrepreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
+      interpreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
     )
     self.assertEqual(len(inputs), 4)
     tflm_interpreter.set_input(inputs[0], 0)
@@ -95,6 +96,63 @@ class PeserveAllTensorsTest(unittest.TestCase):
 
     # Check that all tensors are unique
     self.assertEqual(len(set(tensors)), 7)
+
+
+class InterpreterConfigNameTest(unittest.TestCase):
+  """Tests interpreter_config and its deprecated name, intrepreter_config."""
+
+  def setUp(self):
+    self.model_data = add_four_numbers.generate_model(write_file=False)
+
+  def _checkPreserveAllTensors(self, tflm_interpreter):
+    # GetTensor() works only with kPreserveAllTensors.
+    tflm_interpreter.GetTensor(0, 0)
+
+  def testInterpreterConfig(self):
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      self._checkPreserveAllTensors(
+        runtime.Interpreter.from_bytes(
+          self.model_data,
+          interpreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
+        )
+      )
+
+  def testDefaultConfig(self):
+    with warnings.catch_warnings():
+      warnings.simplefilter("error")
+      tflm_interpreter = runtime.Interpreter.from_bytes(self.model_data)
+    with self.assertRaises(RuntimeError):
+      tflm_interpreter.GetTensor(0, 0)
+
+  def testDeprecatedName(self):
+    makers = (
+      # The public constructor.
+      lambda **kwargs: runtime.Interpreter(self.model_data, [], None, **kwargs),
+      # The from_bytes class method.
+      lambda **kwargs: runtime.Interpreter.from_bytes(
+        self.model_data, **kwargs
+      ),
+    )
+    for maker in makers:
+      with self.subTest(maker=maker):
+        with self.assertWarnsRegex(
+          DeprecationWarning, "use interpreter_config"
+        ) as context:
+          tflm_interpreter = maker(
+            intrepreter_config=runtime.InterpreterConfig.kPreserveAllTensors
+          )
+        # The warning points at the caller, not at runtime.py.
+        self.assertEqual(context.filename, __file__)
+        self._checkPreserveAllTensors(tflm_interpreter)
+
+  def testBothNames(self):
+    with self.assertRaises(TypeError):
+      runtime.Interpreter.from_bytes(
+        self.model_data,
+        interpreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
+        intrepreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
+      )
 
 
 class ConvModelTests(unittest.TestCase):

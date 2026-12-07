@@ -691,7 +691,7 @@ PyObject* InterpreterWrapper::GetTensor(size_t tensor_index,
   if (!interpreter_->preserve_all_tensors()) {
     ThrowRuntimeError(
         "TFLM only supports GetTensor() when using a python interpreter with "
-        "the InterpreterConfig.kPeserverAllTensors interpreter_config");
+        "the InterpreterConfig.kPreserveAllTensors interpreter_config");
     return nullptr;
   }
   return GetEvalTensorDetails(

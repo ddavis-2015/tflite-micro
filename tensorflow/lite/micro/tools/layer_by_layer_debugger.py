@@ -181,7 +181,7 @@ def main() -> None:
 
   tflm_interpreter = runtime.Interpreter.from_file(
     args.input_tflite_file,
-    intrepreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
+    interpreter_config=runtime.InterpreterConfig.kPreserveAllTensors,
   )
 
   kwargs = {
