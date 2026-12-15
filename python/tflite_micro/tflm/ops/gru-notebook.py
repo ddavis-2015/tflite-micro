@@ -430,7 +430,12 @@ def print_litert_comparison(
 # fused=True, its _fuse_if_enabled() method wraps that method in
 #   tf.function(experimental_implements=(
 #       'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } }'))
-# so that the TFLite converter can turn it into one "tflm.gru" operation.
+# so that the TFLite converter can turn it into one "tflm.gru" operation,
+# whose six inputs are the input sequence, initial hidden state, kernel,
+# recurrent kernel, input bias and recurrent bias. The recurrent dropout mask
+# is not one of them: recurrent dropout applies only during training, so
+# training with recurrent dropout calls the unwrapped _gru_sequence() with the
+# mask instead, and the converted (inference) model never needs it.
 # fused is saved in the layer's config, so a model saved and loaded again
 # (Section 10) keeps it.
 # ==============================================================================
@@ -485,8 +490,11 @@ class CustomGRU(keras.layers.Layer):
     self.reset_after = reset_after
     self.fused = fused
     self.input_spec = keras.layers.InputSpec(ndim=3)
-    # _gru_sequence(), wrapped as the fusable "tflm.gru" op when fused.
-    self._gru_sequence_fn = self._fuse_if_enabled(self._gru_sequence)
+    # _gru_sequence() without a recurrent dropout mask, wrapped as the
+    # fusable "tflm.gru" op when fused.
+    self._gru_sequence_fn = self._fuse_if_enabled(
+      self._gru_sequence_without_dropout
+    )
 
   def build(self, input_shape):
     input_dim = input_shape[-1]
@@ -572,10 +580,11 @@ class CustomGRU(keras.layers.Layer):
   def _fuse_if_enabled(self, gru_sequence_fn):
     """Wraps gru_sequence_fn as the fusable "tflm.gru" op when self.fused.
 
-    Called once, from __init__(), with the bound method self._gru_sequence;
-    the result is stored as self._gru_sequence_fn, which call() uses. Each
-    layer gets its own wrapped function, so fused and unfused layers can be
-    mixed.
+    Called once, from __init__(), with the bound method
+    self._gru_sequence_without_dropout; the result is stored as
+    self._gru_sequence_fn, which call() uses whenever there is no recurrent
+    dropout mask. Each layer gets its own wrapped function, so fused and
+    unfused layers can be mixed.
     """
     if not self.fused:
       return gru_sequence_fn
@@ -585,6 +594,20 @@ class CustomGRU(keras.layers.Layer):
       )
     )(gru_sequence_fn)
 
+  def _gru_sequence_without_dropout(
+    self, inputs, h0, kernel, recurrent_kernel, input_bias, recurrent_bias
+  ):
+    """Calls _gru_sequence() with no recurrent dropout mask.
+
+    This is the function wrapped as the fusable "tflm.gru" operation, so its
+    six arguments are the operation's six inputs. Every argument of that
+    function must be a tensor (None is not allowed), which is why the mask is
+    left out of the signature rather than passed as None.
+    """
+    return self._gru_sequence(
+      inputs, h0, kernel, recurrent_kernel, input_bias, recurrent_bias
+    )
+
   def _gru_sequence(
     self,
     inputs,
@@ -593,7 +616,7 @@ class CustomGRU(keras.layers.Layer):
     recurrent_kernel,
     input_bias,
     recurrent_bias,
-    rec_dp_mask,
+    rec_dp_mask=None,
   ):
     """Runs the GRU over all time steps of inputs.
 
@@ -611,6 +634,8 @@ class CustomGRU(keras.layers.Layer):
       input_bias: input bias, shape (3 * units,), or None.
       recurrent_bias: recurrent bias, shape (3 * units,), or None.
       rec_dp_mask: recurrent dropout mask, shape (batch, units), or None.
+        Only given when training with recurrent dropout, and never to the
+        fused function.
 
     Returns:
       (output, h_last): output is the hidden state sequence, shape
@@ -695,28 +720,37 @@ class CustomGRU(keras.layers.Layer):
       else:
         input_bias = bias
 
-    if self.fused:
-      # Every argument of the fusable "tflm.gru" function must be a tensor,
-      # so missing ones are replaced by neutral values: zero biases and an
-      # all-ones recurrent dropout mask. This keeps the fused operation's
-      # inputs the same in every configuration.
-      bias_shape = [3 * self.units]
-      if input_bias is None:
-        input_bias = tf.zeros(bias_shape, dtype=dtype)
-      if recurrent_bias is None:
-        recurrent_bias = tf.zeros(bias_shape, dtype=dtype)
-      if rec_dp_mask is None:
-        rec_dp_mask = tf.ones_like(h0)
-
-    output, h_last = self._gru_sequence_fn(
-      inputs,
-      h0,
-      kernel,
-      recurrent_kernel,
-      input_bias,
-      recurrent_bias,
-      rec_dp_mask,
-    )
+    if rec_dp_mask is not None:
+      # Training with recurrent dropout: the mask is applied at every time
+      # step, so it must reach the loop. Run the unwrapped _gru_sequence(),
+      # which the fused "tflm.gru" operation never sees.
+      output, h_last = self._gru_sequence(
+        inputs,
+        h0,
+        kernel,
+        recurrent_kernel,
+        input_bias,
+        recurrent_bias,
+        rec_dp_mask,
+      )
+    else:
+      if self.fused:
+        # Every argument of the fusable "tflm.gru" function must be a
+        # tensor, so missing biases are replaced by zeros. This keeps the
+        # fused operation's inputs the same in every configuration.
+        bias_shape = [3 * self.units]
+        if input_bias is None:
+          input_bias = tf.zeros(bias_shape, dtype=dtype)
+        if recurrent_bias is None:
+          recurrent_bias = tf.zeros(bias_shape, dtype=dtype)
+      output, h_last = self._gru_sequence_fn(
+        inputs,
+        h0,
+        kernel,
+        recurrent_kernel,
+        input_bias,
+        recurrent_bias,
+      )
 
     if self.stateful:
       self.hidden_state.assign(tf.cast(h_last, self.hidden_state.dtype))
