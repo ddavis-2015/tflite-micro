@@ -8,9 +8,10 @@ package(
 tflm_py_binary(
     name = "gru-notebook",
     srcs = ["gru-notebook.py"],
+    # The "tflm.gru" TFLite kernel plugin, loaded by the script.
+    data = ["//python/tflite_micro/tflm/lite/kernels:libtflm_ops_plugin.so"],
     python_version = "3.11",
     deps = [
-        "@tflm_pip_deps//ai_edge_litert",
         "@tflm_pip_deps//keras",
         "@tflm_pip_deps//numpy",
         "@tflm_pip_deps//tensorflow",

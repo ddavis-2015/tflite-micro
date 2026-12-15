@@ -49,6 +49,21 @@ tflm_cc_library(
     ],
 )
 
+# Float32 GRU computation of the "tflm.gru" operation. A separate library so
+# that the LiteRT kernel plugin (//python/tflite_micro/tflm/lite/kernels) can
+# use it without linking all of the TFLM kernels.
+tflm_cc_library(
+    name = "gru_helper",
+    srcs = ["gru_helper.cc"],
+    hdrs = ["gru_helper.h"],
+    visibility = [":tflite_micro"],
+    deps = [
+        "//tensorflow/lite/micro/kernels/internal:compatibility",
+        "//tensorflow/lite/micro/kernels/internal:reference_base",
+        "//tensorflow/lite/micro/kernels/internal:types",
+    ],
+)
+
 tflm_cc_library(
     name = "circular_buffer_flexbuffers_generated_data",
     srcs = [
@@ -263,7 +278,6 @@ tflm_kernel_cc_library(
         "fully_connected_common.cc",
         "gather.cc",
         "gather_nd.cc",
-        "gru_helper.cc",
         "hard_swish.cc",
         "hard_swish_common.cc",
         "if.cc",
@@ -347,7 +361,6 @@ tflm_kernel_cc_library(
         "dynamic_update_slice.h",
         "ethosu.h",
         "fully_connected.h",
-        "gru_helper.h",
         "hard_swish.h",
         "leaky_relu.h",
         "logical.h",
@@ -411,6 +424,7 @@ tflm_kernel_cc_library(
     ],
     deps = [
         ":activation_utils",
+        ":gru_helper",
         ":kernel_util",
         ":op_macros",
         "//signal/micro/kernels:register_signal_ops",
@@ -427,7 +441,6 @@ tflm_kernel_cc_library(
         "//tensorflow/lite/micro:micro_utils",
         "//tensorflow/lite/micro/kernels:padding",
         "//tensorflow/lite/micro/kernels/internal:common",
-        "//tensorflow/lite/micro/kernels/internal:compatibility",
         "//tensorflow/lite/micro/kernels/internal:cppmath",
         "//tensorflow/lite/micro/kernels/internal:quantization_util",
         "//tensorflow/lite/micro/kernels/internal:reference_base",
