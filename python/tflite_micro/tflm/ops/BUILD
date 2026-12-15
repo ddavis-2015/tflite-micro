@@ -12,6 +12,7 @@ tflm_py_binary(
     data = ["//python/tflite_micro/tflm/lite/kernels:libtflm_ops_plugin.so"],
     python_version = "3.11",
     deps = [
+        "//python/tflite_micro:runtime",
         "@tflm_pip_deps//keras",
         "@tflm_pip_deps//numpy",
         "@tflm_pip_deps//tensorflow",

@@ -12,6 +12,7 @@ import keras
 import numpy as np
 import tensorflow as tf
 from tensorflow.lite.python.interpreter import InterpreterWithCustomOps
+from tflite_micro.python.tflite_micro import runtime as tflm_runtime
 
 # Seed for the random number generator that creates the example data
 # (Section 6), so the data is the same on every run. Also seeds the Keras
@@ -61,8 +62,11 @@ KERAS_GRU_MODEL_FILE = "/tmp/keras_gru_model.keras"
 # loops over the time steps (Section 3) is wrapped in a tf.function marked
 # with experimental_implements as the fusable operation "tflm.gru", so the
 # TFLite converter can replace it with a single "tflm.gru" custom operation.
-# A model converted with fused layers needs a "tflm.gru" kernel to run; the
-# TFLite runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library.
+# A model converted with fused layers needs a "tflm.gru" kernel to run: the
+# TFLite runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library,
+# and the TFLM runs (Sections 19 and 21) from TFLM's own GRU kernel
+# (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python interpreter
+# registers.
 FUSED = True
 
 # Plugin library with the TFLite kernel for the "tflm.gru" custom operation
@@ -121,10 +125,14 @@ KERAS_BATCH_SIZE = (
 #     to TFLite with from_concrete_functions() and from_keras_model().
 #   - save_and_convert(): saves a model to a file, loads it back and converts
 #     it both ways (Section 10).
+#   - run_in_batches(): runs the samples of a data set in batches of a
+#     model's fixed batch size, for run_with_tflite() and run_with_tflm().
 #   - run_with_tflite(): runs a converted model with the TFLite interpreter
 #     (Sections 15 to 18).
-#   - print_tflite_comparison(): reports the difference between TFLite
-#     outputs and Keras predictions (Sections 15 to 18).
+#   - run_with_tflm(): runs a converted model with the TFLM interpreter
+#     (Sections 19 to 22).
+#   - print_interpreter_comparison(): reports the difference between an
+#     interpreter's outputs and Keras predictions (Sections 15 to 22).
 # The helpers read only the Section 1 globals; anything created by a later
 # section (the random number generator, the data sets) is passed to them as
 # an argument.
@@ -345,6 +353,33 @@ def save_and_convert(model, model_file):
   return tflite_model, keras_tflite_model
 
 
+def run_in_batches(run_batch, batch_size, inputs):
+  """Runs inputs through a model in batches of its fixed batch size.
+
+  Args:
+    run_batch: a function that runs the model on one batch, an array of
+      batch_size samples, and returns the model's output for it.
+    batch_size: the model's fixed input batch size.
+    inputs: a float32 array of shape (num_samples, NUM_TIMESTEPS,
+      NUM_INPUT_FEATURES). A final partial batch is padded with zeros, and
+      the outputs for the padding are discarded.
+
+  Returns:
+    The model's outputs for all samples, stacked into one numpy array.
+  """
+  outputs = []
+  for start in range(0, len(inputs), batch_size):
+    batch = inputs[start : start + batch_size]
+    num_samples = len(batch)
+    if num_samples < batch_size:
+      padding = np.zeros(
+        (batch_size - num_samples,) + batch.shape[1:], dtype=batch.dtype
+      )
+      batch = np.concatenate([batch, padding])
+    outputs.append(run_batch(batch)[:num_samples])
+  return np.concatenate(outputs)
+
+
 def run_with_tflite(tflite_model, inputs):
   """Runs tflite_model on inputs with the TFLite interpreter.
 
@@ -355,10 +390,7 @@ def run_with_tflite(tflite_model, inputs):
 
   Args:
     tflite_model: a TFLite flatbuffer, as bytes.
-    inputs: a float32 array of shape (num_samples, NUM_TIMESTEPS,
-      NUM_INPUT_FEATURES). The samples are run in batches of the model's
-      fixed input batch size; a final partial batch is padded with zeros,
-      and the outputs for the padding are discarded.
+    inputs: the samples to run, as for run_in_batches().
 
   Returns:
     The model's outputs for all samples, stacked into one numpy array.
@@ -369,44 +401,67 @@ def run_with_tflite(tflite_model, inputs):
   interpreter.allocate_tensors()
   input_details = interpreter.get_input_details()[0]
   input_index = input_details["index"]
-  batch_size = input_details["shape"][0]
   output_index = interpreter.get_output_details()[0]["index"]
-  outputs = []
-  for start in range(0, len(inputs), batch_size):
-    batch = inputs[start : start + batch_size]
-    num_samples = len(batch)
-    if num_samples < batch_size:
-      padding = np.zeros(
-        (batch_size - num_samples,) + batch.shape[1:], dtype=batch.dtype
-      )
-      batch = np.concatenate([batch, padding])
+
+  def run_batch(batch):
     interpreter.set_tensor(input_index, batch)
     interpreter.invoke()
-    outputs.append(interpreter.get_tensor(output_index)[:num_samples])
-  return np.concatenate(outputs)
+    return interpreter.get_tensor(output_index)
+
+  return run_in_batches(run_batch, input_details["shape"][0], inputs)
 
 
-def print_tflite_comparison(
+def run_with_tflm(tflite_model, inputs):
+  """Runs tflite_model on inputs with the TFLM interpreter.
+
+  The interpreter is TFLM's Python interpreter (python/tflite_micro/
+  runtime.py), whose op resolver has TFLM's "tflm.gru" kernel, so it can also
+  run models with "tflm.gru" custom operations. Its tensor arena has the
+  runtime's default size, 10 times the model size.
+
+  Args:
+    tflite_model: a TFLite flatbuffer, as bytes.
+    inputs: the samples to run, as for run_in_batches().
+
+  Returns:
+    The model's outputs for all samples, stacked into one numpy array.
+  """
+  interpreter = tflm_runtime.Interpreter.from_bytes(tflite_model)
+
+  def run_batch(batch):
+    interpreter.set_input(batch, 0)
+    interpreter.invoke()
+    return interpreter.get_output(0)
+
+  return run_in_batches(
+    run_batch, interpreter.get_input_details(0)["shape"][0], inputs
+  )
+
+
+def print_interpreter_comparison(
+  interpreter_name,
   tflite_model_name,
   input_data_name,
-  tflite_outputs,
+  interpreter_outputs,
   predictions_name,
   predictions,
 ):
   """Prints the max and mean absolute difference between two sets of outputs.
 
   Args:
-    tflite_model_name: name of the converted model that TFLite ran, e.g.
-      "custom_gru_tflite".
+    interpreter_name: name of the interpreter that ran the converted model,
+      "TFLite" or "TFLM".
+    tflite_model_name: name of the converted model that the interpreter ran,
+      e.g. "custom_gru_tflite".
     input_data_name: name of the input data it ran on, e.g. "x_test".
-    tflite_outputs: the TFLite outputs.
+    interpreter_outputs: the interpreter's outputs.
     predictions_name: name of the Keras predictions compared against, e.g.
       "custom_gru_predictions".
     predictions: the Keras predictions, for the same input data.
   """
-  differences = np.abs(tflite_outputs - predictions)
+  differences = np.abs(interpreter_outputs - predictions)
   print(
-    f"TFLite {tflite_model_name}({input_data_name}) vs. "
+    f"{interpreter_name} {tflite_model_name}({input_data_name}) vs. "
     f"{predictions_name}, over {differences.size} outputs: "
     f"max {differences.max():.6e}, mean {differences.mean():.6e}"
   )
@@ -953,8 +1008,9 @@ keras_gru_history = train_model(
 #     its maximum and mean absolute value over all test outputs.
 #
 # Any stateful GRU state is reset to zeros before each model's predictions,
-# so both models (and the TFLite runs of Sections 15 to 18, which start from
-# zero state) process the test samples in order from the same state.
+# so both models (and the TFLite and TFLM runs of Sections 15 to 22, which
+# start from zero state) process the test samples in order from the same
+# state.
 # ==============================================================================
 
 reset_gru_states(custom_gru_model)
@@ -991,12 +1047,13 @@ for label, values in (
 #   - convert_to_tflite() traces the model as a tf.function and converts it
 #     with tf.lite.TFLiteConverter.from_concrete_functions(). Its results,
 #     custom_gru_tflite and keras_gru_tflite, are analyzed in Sections 11 and
-#     12 and run with TFLite in Sections 15 and 16.
+#     12, run with TFLite in Sections 15 and 16 and run with TFLM in Sections
+#     19 and 20.
 #   - convert_keras_model_to_tflite() converts the model with the converter's
 #     Keras entry point, tf.lite.TFLiteConverter.from_keras_model(). Its
 #     results, custom_gru_keras_tflite and keras_gru_keras_tflite, are
-#     analyzed in Sections 13 and 14 and run with TFLite in Sections 17 and
-#     18.
+#     analyzed in Sections 13 and 14, run with TFLite in Sections 17 and 18
+#     and run with TFLM in Sections 21 and 22.
 # ==============================================================================
 
 custom_gru_tflite, custom_gru_keras_tflite = save_and_convert(
@@ -1061,7 +1118,7 @@ tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_keras_tflite)
 #
 # Runs the CustomGRU model converted with from_concrete_functions(),
 # custom_gru_tflite (Section 10), on the test data x_test (Section 6) with
-# run_with_tflite() (Section 2), and reports with print_tflite_comparison()
+# run_with_tflite() (Section 2), and reports with print_interpreter_comparison()
 # (Section 2) the maximum and mean absolute difference between the TFLite
 # outputs and the CustomGRU model's own Keras predictions for x_test,
 # custom_gru_predictions (Section 9).
@@ -1072,10 +1129,11 @@ tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_keras_tflite)
 # ==============================================================================
 
 custom_gru_tflite_outputs = run_with_tflite(custom_gru_tflite, x_test)
-print_tflite_comparison(
+print_interpreter_comparison(
+  interpreter_name="TFLite",
   tflite_model_name="custom_gru_tflite",
   input_data_name="x_test",
-  tflite_outputs=custom_gru_tflite_outputs,
+  interpreter_outputs=custom_gru_tflite_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
@@ -1093,10 +1151,11 @@ print_tflite_comparison(
 # ==============================================================================
 
 keras_gru_tflite_outputs = run_with_tflite(keras_gru_tflite, x_test)
-print_tflite_comparison(
+print_interpreter_comparison(
+  interpreter_name="TFLite",
   tflite_model_name="keras_gru_tflite",
   input_data_name="x_test",
-  tflite_outputs=keras_gru_tflite_outputs,
+  interpreter_outputs=keras_gru_tflite_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
@@ -1118,10 +1177,11 @@ print_tflite_comparison(
 custom_gru_keras_tflite_outputs = run_with_tflite(
   custom_gru_keras_tflite, x_test
 )
-print_tflite_comparison(
+print_interpreter_comparison(
+  interpreter_name="TFLite",
   tflite_model_name="custom_gru_keras_tflite",
   input_data_name="x_test",
-  tflite_outputs=custom_gru_keras_tflite_outputs,
+  interpreter_outputs=custom_gru_keras_tflite_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
@@ -1139,10 +1199,104 @@ print_tflite_comparison(
 # ==============================================================================
 
 keras_gru_keras_tflite_outputs = run_with_tflite(keras_gru_keras_tflite, x_test)
-print_tflite_comparison(
+print_interpreter_comparison(
+  interpreter_name="TFLite",
   tflite_model_name="keras_gru_keras_tflite",
   input_data_name="x_test",
-  tflite_outputs=keras_gru_keras_tflite_outputs,
+  interpreter_outputs=keras_gru_keras_tflite_outputs,
+  predictions_name="keras_gru_predictions",
+  predictions=keras_gru_predictions,
+)
+
+
+# ==============================================================================
+# Section 19: Run the CustomGRU model with the TFLM interpreter
+#
+# Runs the CustomGRU model converted with from_concrete_functions(),
+# custom_gru_tflite (Section 10), on the test data x_test (Section 6) with
+# run_with_tflm() (Section 2), and reports with print_interpreter_comparison()
+# (Section 2) the maximum and mean absolute difference between the TFLM
+# outputs and the CustomGRU model's own Keras predictions for x_test,
+# custom_gru_predictions (Section 9).
+#
+# When the CustomGRU model has fused layers (FUSED, Section 1), the converted
+# model contains "tflm.gru" custom operations, which run with TFLM's own GRU
+# kernel (tensorflow/lite/micro/kernels/gru.cc).
+# ==============================================================================
+
+custom_gru_tflm_outputs = run_with_tflm(custom_gru_tflite, x_test)
+print_interpreter_comparison(
+  interpreter_name="TFLM",
+  tflite_model_name="custom_gru_tflite",
+  input_data_name="x_test",
+  interpreter_outputs=custom_gru_tflm_outputs,
+  predictions_name="custom_gru_predictions",
+  predictions=custom_gru_predictions,
+)
+
+
+# ==============================================================================
+# Section 20: Run the keras.layers.GRU model with the TFLM interpreter
+#
+# Runs the keras.layers.GRU model converted with from_concrete_functions(),
+# keras_gru_tflite (Section 10), on the test data x_test with the TFLM
+# interpreter, using the helpers from Section 2, and reports the maximum and
+# mean absolute difference between the TFLM outputs and the keras.layers.GRU
+# model's own Keras predictions for x_test, keras_gru_predictions (Section 9).
+# ==============================================================================
+
+keras_gru_tflm_outputs = run_with_tflm(keras_gru_tflite, x_test)
+print_interpreter_comparison(
+  interpreter_name="TFLM",
+  tflite_model_name="keras_gru_tflite",
+  input_data_name="x_test",
+  interpreter_outputs=keras_gru_tflm_outputs,
+  predictions_name="keras_gru_predictions",
+  predictions=keras_gru_predictions,
+)
+
+
+# ==============================================================================
+# Section 21: Run the from_keras_model() CustomGRU model with TFLM
+#
+# Runs the CustomGRU model converted with tf.lite.TFLiteConverter.
+# from_keras_model(), custom_gru_keras_tflite (Section 10), on the test data
+# x_test with the TFLM interpreter, using the helpers from Section 2, and
+# reports the maximum and mean absolute difference between the TFLM outputs
+# and the CustomGRU model's own Keras predictions for x_test,
+# custom_gru_predictions (Section 9).
+#
+# Fused layers run with TFLM's own GRU kernel, as in Section 19.
+# ==============================================================================
+
+custom_gru_keras_tflm_outputs = run_with_tflm(custom_gru_keras_tflite, x_test)
+print_interpreter_comparison(
+  interpreter_name="TFLM",
+  tflite_model_name="custom_gru_keras_tflite",
+  input_data_name="x_test",
+  interpreter_outputs=custom_gru_keras_tflm_outputs,
+  predictions_name="custom_gru_predictions",
+  predictions=custom_gru_predictions,
+)
+
+
+# ==============================================================================
+# Section 22: Run the from_keras_model() keras.layers.GRU model with TFLM
+#
+# Runs the keras.layers.GRU model converted with tf.lite.TFLiteConverter.
+# from_keras_model(), keras_gru_keras_tflite (Section 10), on the test data
+# x_test with the TFLM interpreter, using the helpers from Section 2, and
+# reports the maximum and mean absolute difference between the TFLM outputs
+# and the keras.layers.GRU model's own Keras predictions for x_test,
+# keras_gru_predictions (Section 9).
+# ==============================================================================
+
+keras_gru_keras_tflm_outputs = run_with_tflm(keras_gru_keras_tflite, x_test)
+print_interpreter_comparison(
+  interpreter_name="TFLM",
+  tflite_model_name="keras_gru_keras_tflite",
+  input_data_name="x_test",
+  interpreter_outputs=keras_gru_keras_tflm_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
