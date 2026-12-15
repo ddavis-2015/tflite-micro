@@ -71,6 +71,7 @@ PythonOpsResolver::PythonOpsResolver() {
   AddGatherNd();
   AddGreater();
   AddGreaterEqual();
+  AddGru();
   AddHardSwish();
   AddIf();
   AddIrfft();

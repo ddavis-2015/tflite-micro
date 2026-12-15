@@ -685,6 +685,17 @@ class CustomGRU(keras.layers.Layer):
       )
       # Back to batch-major: (batch, timesteps, units).
       output = tf.transpose(outputs_ta.stack(), [1, 0, 2])
+      # The TensorArray's size is the dynamic timesteps tensor, so the
+      # stacked output loses its static time dimension. Restore the static
+      # shape from inputs and h0, so the converted model stores output 0 of a
+      # fused "tflm.gru" operation as (batch, timesteps, units), not with an
+      # unknown time dimension: TFLM sizes tensors from the model and cannot
+      # resize them. tf.ensure_shape() is used rather than set_shape()
+      # because it adds an operation whose result type the TFLite converter
+      # sees; set_shape() only changes the shape known to Python.
+      output = tf.ensure_shape(
+        output, [inputs.shape[0], inputs.shape[1], h0.shape[-1]]
+      )
     else:
       _, h_last = tf.while_loop(
         lambda t, h: t < timesteps,

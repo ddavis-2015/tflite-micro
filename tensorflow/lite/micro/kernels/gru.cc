@@ -1,0 +1,247 @@
+/* Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+// Reference kernel for the "tflm.gru" custom operation: a Keras-style GRU
+// layer, fused into one operation by the TFLite converter (see the CustomGRU
+// layer of python/tflite_micro/tflm/ops/gru-notebook.py). The computation is
+// done by GruSequence() in gru_helper.
+//
+// Inputs:
+//   0 input:            (batch_size, time_steps, input_size)
+//   1 initial state:    (batch_size, units)
+//   2 kernel:           (input_size, 3 * units), Keras layout
+//   3 recurrent kernel: (units, 3 * units), Keras layout
+//   4 input bias:       (3 * units)
+//   5 recurrent bias:   (3 * units)
+// Outputs:
+//   0 output:           (batch_size, time_steps, units) when the layer returns
+//                       sequences, else (batch_size, units)
+//   1 final state:      (batch_size, units)
+//
+// The operation has no custom options, so the layer settings that do not
+// show in the tensor shapes are fixed at the Keras defaults: reset_after is
+// true, the activation is tanh and the recurrent activation is sigmoid.
+// return_sequences is taken from the rank of output 0. TFLM cannot resize
+// tensors, so the output shapes in the model must be static and match the
+// input shapes. Float32 only.
+
+#include "tensorflow/lite/micro/kernels/gru_helper.h"
+#include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "tensorflow/lite/micro/micro_common.h"
+#include "tensorflow/lite/micro/micro_context.h"
+#include "tensorflow/lite/micro/micro_log.h"
+
+namespace tflite {
+namespace micro {
+namespace {
+
+constexpr int kGruInputTensor = 0;
+constexpr int kGruInitialStateTensor = 1;
+constexpr int kGruKernelTensor = 2;
+constexpr int kGruRecurrentKernelTensor = 3;
+constexpr int kGruInputBiasTensor = 4;
+constexpr int kGruRecurrentBiasTensor = 5;
+constexpr int kGruNumInputs = 6;
+
+constexpr int kGruOutputTensor = 0;
+constexpr int kGruFinalStateTensor = 1;
+constexpr int kGruNumOutputs = 2;
+
+struct OpDataGru {
+  GruParams params;
+  // Index of the GruSequence() scratch buffer, requested in GruPrepare().
+  int scratch_buffer_index;
+};
+
+// Returns true if tensor has num_dims dimensions, equal to dims.
+bool HasDims(const TfLiteTensor* tensor, int num_dims, const int* dims) {
+  if (NumDimensions(tensor) != num_dims) {
+    return false;
+  }
+  for (int i = 0; i < num_dims; ++i) {
+    if (SizeOfDimension(tensor, i) != dims[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Checks the types and shapes of the operation's tensors and sets params from
+// them.
+TfLiteStatus SetGruParams(TfLiteContext* context,
+                          const TfLiteTensor* const* inputs,
+                          const TfLiteTensor* const* outputs,
+                          GruParams* params) {
+  for (int i = 0; i < kGruNumInputs; ++i) {
+    TF_LITE_ENSURE(context, inputs[i] != nullptr);
+    TF_LITE_ENSURE_TYPES_EQ(context, inputs[i]->type, kTfLiteFloat32);
+  }
+  for (int i = 0; i < kGruNumOutputs; ++i) {
+    TF_LITE_ENSURE(context, outputs[i] != nullptr);
+    TF_LITE_ENSURE_TYPES_EQ(context, outputs[i]->type, kTfLiteFloat32);
+  }
+
+  // Layer sizes, from the input and the recurrent kernel.
+  const TfLiteTensor* input = inputs[kGruInputTensor];
+  const TfLiteTensor* recurrent_kernel = inputs[kGruRecurrentKernelTensor];
+  TF_LITE_ENSURE_EQ(context, NumDimensions(input), 3);
+  TF_LITE_ENSURE_EQ(context, NumDimensions(recurrent_kernel), 2);
+  const int batch_size = SizeOfDimension(input, 0);
+  const int time_steps = SizeOfDimension(input, 1);
+  const int input_size = SizeOfDimension(input, 2);
+  const int units = SizeOfDimension(recurrent_kernel, 0);
+  TF_LITE_ENSURE(context, batch_size > 0);
+  TF_LITE_ENSURE(context, time_steps > 0);
+  TF_LITE_ENSURE(context, input_size > 0);
+  TF_LITE_ENSURE(context, units > 0);
+  const int gate_size = 3 * units;
+
+  // Every other input must match those sizes.
+  const int state_dims[] = {batch_size, units};
+  const int kernel_dims[] = {input_size, gate_size};
+  const int recurrent_kernel_dims[] = {units, gate_size};
+  const int bias_dims[] = {gate_size};
+  TF_LITE_ENSURE(context,
+                 HasDims(inputs[kGruInitialStateTensor], 2, state_dims));
+  TF_LITE_ENSURE(context, HasDims(inputs[kGruKernelTensor], 2, kernel_dims));
+  TF_LITE_ENSURE(context, HasDims(recurrent_kernel, 2, recurrent_kernel_dims));
+  TF_LITE_ENSURE(context, HasDims(inputs[kGruInputBiasTensor], 1, bias_dims));
+  TF_LITE_ENSURE(context,
+                 HasDims(inputs[kGruRecurrentBiasTensor], 1, bias_dims));
+
+  // The layer returns the whole sequence when output 0 has a time dimension.
+  // Both outputs are written in full, so their shapes in the model must be
+  // the actual shapes: a dimension the converter left unknown (stored as 1)
+  // would leave the output buffer too small.
+  const TfLiteTensor* output = outputs[kGruOutputTensor];
+  const bool return_sequences = NumDimensions(output) == 3;
+  const int sequence_dims[] = {batch_size, time_steps, units};
+  const bool output_ok = return_sequences ? HasDims(output, 3, sequence_dims)
+                                          : HasDims(output, 2, state_dims);
+  if (!output_ok) {
+    MicroPrintf(
+        "GRU output 0 must have the static shape (%d, %d, %d) or "
+        "(%d, %d)",
+        batch_size, time_steps, units, batch_size, units);
+    return kTfLiteError;
+  }
+  TF_LITE_ENSURE(context,
+                 HasDims(outputs[kGruFinalStateTensor], 2, state_dims));
+
+  params->batch_size = batch_size;
+  params->time_steps = time_steps;
+  params->input_size = input_size;
+  params->units = units;
+  params->activation = GruActivation::kTanh;
+  params->recurrent_activation = GruActivation::kSigmoid;
+  params->reset_after = true;
+  params->return_sequences = return_sequences;
+  return kTfLiteOk;
+}
+
+void* GruInit(TfLiteContext* context, const char* buffer, size_t length) {
+  // The operation has no custom options to parse from 'buffer'. Allocate the
+  // object that carries the layer settings from GruPrepare() to GruEval().
+  MicroContext* micro_context = GetMicroContext(context);
+  return micro_context->AllocatePersistentBuffer(sizeof(OpDataGru));
+}
+
+TfLiteStatus GruPrepare(TfLiteContext* context, TfLiteNode* node) {
+  TF_LITE_ENSURE(context, node->user_data != nullptr);
+  TF_LITE_ENSURE_EQ(context, NumInputs(node), kGruNumInputs);
+  TF_LITE_ENSURE_EQ(context, NumOutputs(node), kGruNumOutputs);
+  OpDataGru* data = static_cast<OpDataGru*>(node->user_data);
+
+  MicroContext* micro_context = GetMicroContext(context);
+  TfLiteTensor* inputs[kGruNumInputs];
+  for (int i = 0; i < kGruNumInputs; ++i) {
+    inputs[i] = micro_context->AllocateTempInputTensor(node, i);
+  }
+  TfLiteTensor* outputs[kGruNumOutputs];
+  for (int i = 0; i < kGruNumOutputs; ++i) {
+    outputs[i] = micro_context->AllocateTempOutputTensor(node, i);
+  }
+
+  TfLiteStatus status = SetGruParams(context, inputs, outputs, &data->params);
+  if (status == kTfLiteOk) {
+    status = context->RequestScratchBufferInArena(
+        context, GruSequenceScratchBufferSize(data->params),
+        &data->scratch_buffer_index);
+  }
+
+  for (TfLiteTensor* tensor : inputs) {
+    if (tensor != nullptr) {
+      micro_context->DeallocateTempTfLiteTensor(tensor);
+    }
+  }
+  for (TfLiteTensor* tensor : outputs) {
+    if (tensor != nullptr) {
+      micro_context->DeallocateTempTfLiteTensor(tensor);
+    }
+  }
+  return status;
+}
+
+TfLiteStatus GruEval(TfLiteContext* context, TfLiteNode* node) {
+  TFLITE_DCHECK(node->user_data != nullptr);
+  const OpDataGru& data = *static_cast<const OpDataGru*>(node->user_data);
+
+  const TfLiteEvalTensor* input =
+      tflite::micro::GetEvalInput(context, node, kGruInputTensor);
+  const TfLiteEvalTensor* initial_state =
+      tflite::micro::GetEvalInput(context, node, kGruInitialStateTensor);
+  const TfLiteEvalTensor* kernel =
+      tflite::micro::GetEvalInput(context, node, kGruKernelTensor);
+  const TfLiteEvalTensor* recurrent_kernel =
+      tflite::micro::GetEvalInput(context, node, kGruRecurrentKernelTensor);
+  const TfLiteEvalTensor* input_bias =
+      tflite::micro::GetEvalInput(context, node, kGruInputBiasTensor);
+  const TfLiteEvalTensor* recurrent_bias =
+      tflite::micro::GetEvalInput(context, node, kGruRecurrentBiasTensor);
+  TfLiteEvalTensor* output =
+      tflite::micro::GetEvalOutput(context, node, kGruOutputTensor);
+  TfLiteEvalTensor* final_state =
+      tflite::micro::GetEvalOutput(context, node, kGruFinalStateTensor);
+
+  switch (input->type) {
+    case kTfLiteFloat32: {
+      float* scratch = static_cast<float*>(
+          context->GetScratchBuffer(context, data.scratch_buffer_index));
+      TF_LITE_ENSURE(context, scratch != nullptr);
+      GruSequence(data.params, tflite::micro::GetTensorData<float>(input),
+                  tflite::micro::GetTensorData<float>(initial_state),
+                  tflite::micro::GetTensorData<float>(kernel),
+                  tflite::micro::GetTensorData<float>(recurrent_kernel),
+                  tflite::micro::GetTensorData<float>(input_bias),
+                  tflite::micro::GetTensorData<float>(recurrent_bias),
+                  tflite::micro::GetTensorData<float>(output),
+                  tflite::micro::GetTensorData<float>(final_state), scratch);
+      return kTfLiteOk;
+    }
+    default:
+      MicroPrintf("GRU doesn't support input type %s",
+                  TfLiteTypeGetName(input->type));
+      return kTfLiteError;
+  }
+}
+
+}  // namespace
+
+TFLMRegistration Register_GRU() {
+  return tflite::micro::RegisterOp(GruInit, GruPrepare, GruEval);
+}
+
+}  // namespace micro
+}  // namespace tflite

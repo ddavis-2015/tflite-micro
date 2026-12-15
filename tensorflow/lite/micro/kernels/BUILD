@@ -278,6 +278,7 @@ tflm_kernel_cc_library(
         "fully_connected_common.cc",
         "gather.cc",
         "gather_nd.cc",
+        "gru.cc",
         "hard_swish.cc",
         "hard_swish_common.cc",
         "if.cc",
@@ -1059,6 +1060,20 @@ tflm_cc_test(
         ":kernel_runner",
         "//tensorflow/lite/micro:micro_common",
         "//tensorflow/lite/micro:micro_utils",
+        "//tensorflow/lite/micro:op_resolvers",
+        "//tensorflow/lite/micro:test_helpers",
+        "//tensorflow/lite/micro/testing:micro_test",
+    ],
+)
+
+tflm_cc_test(
+    name = "gru_test",
+    srcs = [
+        "gru_test.cc",
+    ],
+    deps = [
+        ":kernel_runner",
+        "//tensorflow/lite/micro:micro_common",
         "//tensorflow/lite/micro:op_resolvers",
         "//tensorflow/lite/micro:test_helpers",
         "//tensorflow/lite/micro/testing:micro_test",

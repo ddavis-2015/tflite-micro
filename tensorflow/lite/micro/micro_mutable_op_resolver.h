@@ -382,6 +382,11 @@ class MicroMutableOpResolver : public MicroOpResolver {
                       ParseGreaterEqual);
   }
 
+  TfLiteStatus AddGru() {
+    const TFLMRegistration& registration = tflite::Register_GRU();
+    return AddCustom("tflm.gru", &registration);
+  }
+
   TfLiteStatus AddHardSwish(
       const TFLMRegistration& registration = tflite::Register_HARD_SWISH()) {
     return AddBuiltin(BuiltinOperator_HARD_SWISH, registration, ParseHardSwish);
