@@ -13,6 +13,7 @@ import numpy as np
 import tensorflow as tf
 from tensorflow.lite.python.interpreter import InterpreterWithCustomOps
 from tflite_micro.python.tflite_micro import runtime as tflm_runtime
+from tflite_micro.python.tflite_micro.tflm.ops.gru import CustomGRU
 
 # Seed for the random number generator that creates the example data
 # (Section 6), so the data is the same on every run. Also seeds the Keras
@@ -57,11 +58,21 @@ LEARNING_RATE = 0.001
 CUSTOM_GRU_MODEL_FILE = "/tmp/custom_gru_model.keras"
 KERAS_GRU_MODEL_FILE = "/tmp/keras_gru_model.keras"
 
+# Fixed files in /tmp that the converted TFLite models are saved to
+# (Section 10), one per model and conversion, named after the variable that
+# holds the converted model (custom_gru_tflite is saved to custom_gru.tflite,
+# and so on). The Analyzer runs (Sections 11 to 14) analyze these files.
+CUSTOM_GRU_TFLITE_FILE = "/tmp/custom_gru.tflite"
+CUSTOM_GRU_KERAS_TFLITE_FILE = "/tmp/custom_gru_keras.tflite"
+KERAS_GRU_TFLITE_FILE = "/tmp/keras_gru.tflite"
+KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
+
 # Passed as fused= to the CustomGRU layers of the example model (Section 4),
 # the only place it is read. When True, the part of each CustomGRU layer that
-# loops over the time steps (Section 3) is wrapped in a tf.function marked
-# with experimental_implements as the fusable operation "tflm.gru", so the
-# TFLite converter can replace it with a single "tflm.gru" custom operation.
+# loops over the time steps (gru.py, Section 3) is wrapped in a tf.function
+# marked with experimental_implements as the fusable operation "tflm.gru", so
+# the TFLite converter can replace it with a single "tflm.gru" custom
+# operation.
 # A model converted with fused layers needs a "tflm.gru" kernel to run: the
 # TFLite runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library,
 # and the TFLM runs (Sections 19 and 21) from TFLM's own GRU kernel
@@ -123,16 +134,18 @@ KERAS_BATCH_SIZE = (
 #   - train_model(): compiles and trains a model (Sections 7 and 8).
 #   - convert_to_tflite() and convert_keras_model_to_tflite(): convert a model
 #     to TFLite with from_concrete_functions() and from_keras_model().
-#   - save_and_convert(): saves a model to a file, loads it back and converts
-#     it both ways (Section 10).
+#   - save_and_convert(): saves a model to a file, loads it back, converts it
+#     both ways and saves both converted models to files (Section 10).
 #   - run_in_batches(): runs the samples of a data set in batches of a
 #     model's fixed batch size, for run_with_tflite() and run_with_tflm().
 #   - run_with_tflite(): runs a converted model with the TFLite interpreter
 #     (Sections 15 to 18).
 #   - run_with_tflm(): runs a converted model with the TFLM interpreter
 #     (Sections 19 to 22).
-#   - print_interpreter_comparison(): reports the difference between an
-#     interpreter's outputs and Keras predictions (Sections 15 to 22).
+#   - print_interpreter_comparison_header() and
+#     print_interpreter_comparison(): print the column headings and one row
+#     of a table of the differences between an interpreter's outputs and
+#     Keras predictions (Sections 15 to 22).
 # The helpers read only the Section 1 globals; anything created by a later
 # section (the random number generator, the data sets) is passed to them as
 # an argument.
@@ -329,8 +342,14 @@ def convert_keras_model_to_tflite(model):
   return converter.convert()
 
 
-def save_and_convert(model, model_file):
+def save_and_convert(model, model_file, tflite_file, keras_tflite_file):
   """Saves model to model_file, loads it back and converts it two ways.
+
+  Args:
+    model: the trained Keras model.
+    model_file: the .keras file to save the model to and load it from.
+    tflite_file: the file to save the from_concrete_functions() conversion to.
+    keras_tflite_file: the file to save the from_keras_model() conversion to.
 
   Returns:
     (from_concrete_functions flatbuffer, from_keras_model flatbuffer), both
@@ -350,6 +369,13 @@ def save_and_convert(model, model_file):
     f"from_concrete_functions() {len(tflite_model)} bytes, "
     f"from_keras_model() {len(keras_tflite_model)} bytes"
   )
+  for converted_model, converted_file in (
+    (tflite_model, tflite_file),
+    (keras_tflite_model, keras_tflite_file),
+  ):
+    with open(converted_file, "wb") as f:
+      f.write(converted_model)
+    print(f"{model.name}: saved converted model to {converted_file}")
   return tflite_model, keras_tflite_model
 
 
@@ -438,6 +464,41 @@ def run_with_tflm(tflite_model, inputs):
   )
 
 
+def format_comparison_row(
+  interpreter, model, input_data, predictions, outputs, max_diff, mean_diff
+):
+  """Formats one row of the interpreter comparison table as aligned columns.
+
+  The text columns are left-aligned and the numeric columns right-aligned, in
+  widths that fit the names used in Sections 15 to 22.
+  """
+  return (
+    f"{interpreter:<13}{model:<25}{input_data:<8}{predictions:<24}"
+    f"{outputs:>8}{max_diff:>14}{mean_diff:>14}"
+  )
+
+
+def print_interpreter_comparison_header():
+  """Prints the column headings of the interpreter comparison table.
+
+  The columns are: the interpreter, the converted model it ran, the input
+  data, the Keras predictions compared against, the number of outputs
+  compared, and the maximum and mean absolute difference between the
+  interpreter's outputs and the predictions.
+  """
+  print(
+    format_comparison_row(
+      "interpreter",
+      "model",
+      "input",
+      "compared with",
+      "outputs",
+      "max |diff|",
+      "mean |diff|",
+    )
+  )
+
+
 def print_interpreter_comparison(
   interpreter_name,
   tflite_model_name,
@@ -447,6 +508,9 @@ def print_interpreter_comparison(
   predictions,
 ):
   """Prints the max and mean absolute difference between two sets of outputs.
+
+  Prints one row of the table whose column headings
+  print_interpreter_comparison_header() prints.
 
   Args:
     interpreter_name: name of the interpreter that ran the converted model,
@@ -461,429 +525,30 @@ def print_interpreter_comparison(
   """
   differences = np.abs(interpreter_outputs - predictions)
   print(
-    f"{interpreter_name} {tflite_model_name}({input_data_name}) vs. "
-    f"{predictions_name}, over {differences.size} outputs: "
-    f"max {differences.max():.6e}, mean {differences.mean():.6e}"
+    format_comparison_row(
+      interpreter_name,
+      tflite_model_name,
+      input_data_name,
+      predictions_name,
+      f"{differences.size}",
+      f"{differences.max():.6e}",
+      f"{differences.mean():.6e}",
+    )
   )
 
 
 # ==============================================================================
 # Section 3: CustomGRU layer
 #
-# CustomGRU is a Keras layer that re-implements keras.layers.GRU using only
-# standard Keras and TensorFlow operations (matmul, split, activations and a
-# tf.while_loop over the time axis), so the GRU math is explicit.
-#
-# Weights use the same layout as keras.layers.GRU, so weights can be copied
-# between the two layers with get_weights()/set_weights():
-#   kernel:           (input_dim, 3 * units), gate order [z, r, h]
-#   recurrent_kernel: (units, 3 * units),     gate order [z, r, h]
-#   bias:             (2, 3 * units) when reset_after=True (row 0 is the input
-#                     bias, row 1 the recurrent bias), else (3 * units,)
-# All weights and biases are trainable.
-#
-# Supported keras.layers.GRU parameters (those whose default is not None):
-#   units, activation, recurrent_activation, use_bias, kernel_initializer,
-#   recurrent_initializer, bias_initializer, dropout, recurrent_dropout,
-#   return_sequences, return_state, stateful, reset_after
-# Not supported: use_cudnn, unroll, go_backwards, and the parameters whose
-# default is None (regularizers, constraints, seed).
-# Added parameter: fused (default False), described below.
-#
-# All computation over the time steps (the input projection, the time-major
-# transposes and the tf.while_loop with each step's GRU math) is in one
-# method, _gru_sequence(), which receives the weights as tensor arguments
-# rather than reading the layer's variables. When the layer is created with
-# fused=True, its _fuse_if_enabled() method wraps that method in
-#   tf.function(experimental_implements=(
-#       'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } }'))
-# so that the TFLite converter can turn it into one "tflm.gru" operation,
-# whose six inputs are the input sequence, initial hidden state, kernel,
-# recurrent kernel, input bias and recurrent bias. The recurrent dropout mask
-# is not one of them: recurrent dropout applies only during training, so
-# training with recurrent dropout calls the unwrapped _gru_sequence() with the
-# mask instead, and the converted (inference) model never needs it.
-# fused is saved in the layer's config, so a model saved and loaded again
-# (Section 10) keeps it.
+# CustomGRU, the GRU layer of the CustomGRU example model (Section 4), is
+# defined in gru.py, next to this script, and imported in Section 1. It
+# re-implements keras.layers.GRU with standard TensorFlow operations and the
+# same weight layout. With fused=True (FUSED, Section 1), its loop over the
+# time steps is wrapped as the fusable "tflm.gru" operation, whose six inputs
+# are the input sequence, initial hidden state, kernel, recurrent kernel,
+# input bias and recurrent bias. The gru.py module docstring describes the
+# layer in detail.
 # ==============================================================================
-
-
-@keras.saving.register_keras_serializable(package="gru_notebook")
-class CustomGRU(keras.layers.Layer):
-  """Gated Recurrent Unit layer built from standard TensorFlow operations.
-
-  Inputs have shape (batch, timesteps, features). The output is the last
-  hidden state, shape (batch, units), or the full hidden state sequence,
-  shape (batch, timesteps, units), when return_sequences=True. When
-  return_state=True the layer returns [output, final_state].
-
-  The layer is called as layer(inputs, initial_state=None, training=None).
-  """
-
-  def __init__(
-    self,
-    units,
-    activation="tanh",
-    recurrent_activation="sigmoid",
-    use_bias=True,
-    kernel_initializer="glorot_uniform",
-    recurrent_initializer="orthogonal",
-    bias_initializer="zeros",
-    dropout=0.0,
-    recurrent_dropout=0.0,
-    return_sequences=False,
-    return_state=False,
-    stateful=False,
-    reset_after=True,
-    fused=False,
-    **kwargs,
-  ):
-    super().__init__(**kwargs)
-    if units <= 0:
-      raise ValueError(f"units must be a positive integer, got {units}")
-    self.units = int(units)
-    self.activation = keras.activations.get(activation)
-    self.recurrent_activation = keras.activations.get(recurrent_activation)
-    self.use_bias = use_bias
-    self.kernel_initializer = keras.initializers.get(kernel_initializer)
-    self.recurrent_initializer = keras.initializers.get(recurrent_initializer)
-    self.bias_initializer = keras.initializers.get(bias_initializer)
-    # Clamp the dropout rates to [0, 1], as keras.layers.GRU does.
-    self.dropout = min(1.0, max(0.0, dropout))
-    self.recurrent_dropout = min(1.0, max(0.0, recurrent_dropout))
-    self.return_sequences = return_sequences
-    self.return_state = return_state
-    self.stateful = stateful
-    self.reset_after = reset_after
-    self.fused = fused
-    self.input_spec = keras.layers.InputSpec(ndim=3)
-    # _gru_sequence() without a recurrent dropout mask, wrapped as the
-    # fusable "tflm.gru" op when fused.
-    self._gru_sequence_fn = self._fuse_if_enabled(
-      self._gru_sequence_without_dropout
-    )
-
-  def build(self, input_shape):
-    input_dim = input_shape[-1]
-    self.kernel = self.add_weight(
-      name="kernel",
-      shape=(input_dim, 3 * self.units),
-      initializer=self.kernel_initializer,
-      trainable=True,
-    )
-    self.recurrent_kernel = self.add_weight(
-      name="recurrent_kernel",
-      shape=(self.units, 3 * self.units),
-      initializer=self.recurrent_initializer,
-      trainable=True,
-    )
-    if self.use_bias:
-      if self.reset_after:
-        bias_shape = (2, 3 * self.units)
-      else:
-        bias_shape = (3 * self.units,)
-      self.bias = self.add_weight(
-        name="bias",
-        shape=bias_shape,
-        initializer=self.bias_initializer,
-        trainable=True,
-      )
-    else:
-      self.bias = None
-    if self.stateful:
-      batch_size = input_shape[0]
-      if batch_size is None:
-        raise ValueError(
-          "A stateful CustomGRU needs a fixed batch size, e.g. "
-          "keras.Input(shape=..., batch_size=...)."
-        )
-      # The hidden state carried from one batch to the next. It is layer
-      # state, not a weight, so it is not trainable.
-      self.hidden_state = self.add_weight(
-        name="hidden_state",
-        shape=(batch_size, self.units),
-        initializer="zeros",
-        trainable=False,
-      )
-    self.built = True
-
-  def _step(self, x_t, h_tm1, recurrent_kernel, recurrent_bias, rec_dp_mask):
-    """Computes one GRU time step.
-
-    Args:
-      x_t: input projection for this step, x @ kernel + input bias, with
-        shape (batch, 3 * units) and gate order [z, r, h].
-      h_tm1: hidden state from the previous step, shape (batch, units).
-      recurrent_kernel: recurrent weights, shape (units, 3 * units).
-      recurrent_bias: recurrent bias, shape (3 * units,), or None.
-      rec_dp_mask: recurrent dropout mask, shape (batch, units), or None.
-
-    Returns:
-      The new hidden state, shape (batch, units).
-    """
-    h_rec = h_tm1 if rec_dp_mask is None else h_tm1 * rec_dp_mask
-    x_z, x_r, x_h = tf.split(x_t, 3, axis=-1)
-
-    if self.reset_after:
-      # The reset gate is applied after the recurrent matmul.
-      rec = tf.matmul(h_rec, recurrent_kernel)
-      if recurrent_bias is not None:
-        rec = rec + recurrent_bias
-      rec_z, rec_r, rec_h = tf.split(rec, 3, axis=-1)
-      z = self.recurrent_activation(x_z + rec_z)
-      r = self.recurrent_activation(x_r + rec_r)
-      hh = self.activation(x_h + r * rec_h)
-    else:
-      # The reset gate is applied to the hidden state before the matmul.
-      rec_zr = tf.matmul(h_rec, recurrent_kernel[:, : 2 * self.units])
-      rec_z, rec_r = tf.split(rec_zr, 2, axis=-1)
-      z = self.recurrent_activation(x_z + rec_z)
-      r = self.recurrent_activation(x_r + rec_r)
-      rec_h = tf.matmul(r * h_rec, recurrent_kernel[:, 2 * self.units :])
-      hh = self.activation(x_h + rec_h)
-
-    return z * h_tm1 + (1.0 - z) * hh
-
-  def _fuse_if_enabled(self, gru_sequence_fn):
-    """Wraps gru_sequence_fn as the fusable "tflm.gru" op when self.fused.
-
-    Called once, from __init__(), with the bound method
-    self._gru_sequence_without_dropout; the result is stored as
-    self._gru_sequence_fn, which call() uses whenever there is no recurrent
-    dropout mask. Each layer gets its own wrapped function, so fused and
-    unfused layers can be mixed.
-    """
-    if not self.fused:
-      return gru_sequence_fn
-    return tf.function(
-      experimental_implements=(
-        'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } }'
-      )
-    )(gru_sequence_fn)
-
-  def _gru_sequence_without_dropout(
-    self, inputs, h0, kernel, recurrent_kernel, input_bias, recurrent_bias
-  ):
-    """Calls _gru_sequence() with no recurrent dropout mask.
-
-    This is the function wrapped as the fusable "tflm.gru" operation, so its
-    six arguments are the operation's six inputs. Every argument of that
-    function must be a tensor (None is not allowed), which is why the mask is
-    left out of the signature rather than passed as None.
-    """
-    return self._gru_sequence(
-      inputs, h0, kernel, recurrent_kernel, input_bias, recurrent_bias
-    )
-
-  def _gru_sequence(
-    self,
-    inputs,
-    h0,
-    kernel,
-    recurrent_kernel,
-    input_bias,
-    recurrent_bias,
-    rec_dp_mask=None,
-  ):
-    """Runs the GRU over all time steps of inputs.
-
-    Holds all of the layer's computation that involves the time steps and the
-    loop over them, so that it can be wrapped as the "tflm.gru" fusable
-    operation (see _fuse_if_enabled()). All weights arrive as tensor
-    arguments; nothing here reads the layer's variables.
-
-    Args:
-      inputs: input sequences, shape (batch, timesteps, input_dim), with any
-        input dropout already applied.
-      h0: initial hidden state, shape (batch, units).
-      kernel: input weights, shape (input_dim, 3 * units).
-      recurrent_kernel: recurrent weights, shape (units, 3 * units).
-      input_bias: input bias, shape (3 * units,), or None.
-      recurrent_bias: recurrent bias, shape (3 * units,), or None.
-      rec_dp_mask: recurrent dropout mask, shape (batch, units), or None.
-        Only given when training with recurrent dropout, and never to the
-        fused function.
-
-    Returns:
-      (output, h_last): output is the hidden state sequence, shape
-      (batch, timesteps, units), when return_sequences=True, else the last
-      hidden state; h_last is the last hidden state, shape (batch, units).
-    """
-    # Project the inputs for all time steps at once, then make the result
-    # time-major: (timesteps, batch, 3 * units).
-    x_proj = tf.matmul(inputs, kernel)
-    if input_bias is not None:
-      x_proj = x_proj + input_bias
-    x_proj = tf.transpose(x_proj, [1, 0, 2])
-    timesteps = tf.shape(x_proj)[0]
-
-    def step(t, h_tm1):
-      return self._step(
-        x_proj[t], h_tm1, recurrent_kernel, recurrent_bias, rec_dp_mask
-      )
-
-    if self.return_sequences:
-      # A declared element shape lets the TFLite converter lower the
-      # TensorArray to builtin TFLite operations when the batch size is fixed.
-      outputs_ta = tf.TensorArray(
-        inputs.dtype, size=timesteps, element_shape=h0.shape
-      )
-
-      def body(t, h_tm1, ta):
-        h = step(t, h_tm1)
-        return t + 1, h, ta.write(t, h)
-
-      _, h_last, outputs_ta = tf.while_loop(
-        lambda t, h, ta: t < timesteps,
-        body,
-        (tf.constant(0), h0, outputs_ta),
-      )
-      # Back to batch-major: (batch, timesteps, units).
-      output = tf.transpose(outputs_ta.stack(), [1, 0, 2])
-      # The TensorArray's size is the dynamic timesteps tensor, so the
-      # stacked output loses its static time dimension. Restore the static
-      # shape from inputs and h0, so the converted model stores output 0 of a
-      # fused "tflm.gru" operation as (batch, timesteps, units), not with an
-      # unknown time dimension: TFLM sizes tensors from the model and cannot
-      # resize them. tf.ensure_shape() is used rather than set_shape()
-      # because it adds an operation whose result type the TFLite converter
-      # sees; set_shape() only changes the shape known to Python.
-      output = tf.ensure_shape(
-        output, [inputs.shape[0], inputs.shape[1], h0.shape[-1]]
-      )
-    else:
-      _, h_last = tf.while_loop(
-        lambda t, h: t < timesteps,
-        lambda t, h: (t + 1, step(t, h)),
-        (tf.constant(0), h0),
-      )
-      output = h_last
-
-    return output, h_last
-
-  def call(self, inputs, initial_state=None, training=None):
-    inputs = tf.convert_to_tensor(inputs)
-    dtype = inputs.dtype
-    batch_size = tf.shape(inputs)[0]
-
-    # Initial hidden state: an explicit initial_state wins, then the carried
-    # state of a stateful layer, then zeros.
-    if initial_state is not None:
-      if isinstance(initial_state, (list, tuple)):
-        initial_state = initial_state[0]
-      h0 = tf.cast(initial_state, dtype)
-    elif self.stateful:
-      h0 = tf.cast(tf.convert_to_tensor(self.hidden_state), dtype)
-    else:
-      h0 = tf.zeros([batch_size, self.units], dtype=dtype)
-
-    # Dropout masks are drawn once per call and reused at every time step.
-    if training and 0.0 < self.dropout < 1.0:
-      dp_mask = tf.nn.dropout(tf.ones_like(inputs[:, 0, :]), rate=self.dropout)
-      inputs = inputs * tf.expand_dims(dp_mask, axis=1)
-    rec_dp_mask = None
-    if training and 0.0 < self.recurrent_dropout < 1.0:
-      rec_dp_mask = tf.nn.dropout(tf.ones_like(h0), rate=self.recurrent_dropout)
-
-    kernel = tf.cast(tf.convert_to_tensor(self.kernel), dtype)
-    recurrent_kernel = tf.cast(
-      tf.convert_to_tensor(self.recurrent_kernel), dtype
-    )
-    input_bias = None
-    recurrent_bias = None
-    if self.use_bias:
-      bias = tf.cast(tf.convert_to_tensor(self.bias), dtype)
-      if self.reset_after:
-        input_bias, recurrent_bias = bias[0], bias[1]
-      else:
-        input_bias = bias
-
-    if rec_dp_mask is not None:
-      # Training with recurrent dropout: the mask is applied at every time
-      # step, so it must reach the loop. Run the unwrapped _gru_sequence(),
-      # which the fused "tflm.gru" operation never sees.
-      output, h_last = self._gru_sequence(
-        inputs,
-        h0,
-        kernel,
-        recurrent_kernel,
-        input_bias,
-        recurrent_bias,
-        rec_dp_mask,
-      )
-    else:
-      if self.fused:
-        # Every argument of the fusable "tflm.gru" function must be a
-        # tensor, so missing biases are replaced by zeros. This keeps the
-        # fused operation's inputs the same in every configuration.
-        bias_shape = [3 * self.units]
-        if input_bias is None:
-          input_bias = tf.zeros(bias_shape, dtype=dtype)
-        if recurrent_bias is None:
-          recurrent_bias = tf.zeros(bias_shape, dtype=dtype)
-      output, h_last = self._gru_sequence_fn(
-        inputs,
-        h0,
-        kernel,
-        recurrent_kernel,
-        input_bias,
-        recurrent_bias,
-      )
-
-    if self.stateful:
-      self.hidden_state.assign(tf.cast(h_last, self.hidden_state.dtype))
-
-    if self.return_state:
-      return [output, h_last]
-    return output
-
-  def compute_output_shape(self, input_shape):
-    batch_size = input_shape[0]
-    state_shape = (batch_size, self.units)
-    if self.return_sequences:
-      output_shape = (batch_size, input_shape[1], self.units)
-    else:
-      output_shape = state_shape
-    if self.return_state:
-      return [output_shape, state_shape]
-    return output_shape
-
-  def reset_state(self):
-    """Resets the carried hidden state of a stateful layer to zeros."""
-    if self.stateful and self.built:
-      self.hidden_state.assign(tf.zeros_like(self.hidden_state))
-
-  def reset_states(self):
-    """Alias for reset_state(), the Keras 2 name."""
-    self.reset_state()
-
-  def get_config(self):
-    config = super().get_config()
-    config.update(
-      {
-        "units": self.units,
-        "activation": keras.activations.serialize(self.activation),
-        "recurrent_activation": keras.activations.serialize(
-          self.recurrent_activation
-        ),
-        "use_bias": self.use_bias,
-        "kernel_initializer": keras.initializers.serialize(
-          self.kernel_initializer
-        ),
-        "recurrent_initializer": keras.initializers.serialize(
-          self.recurrent_initializer
-        ),
-        "bias_initializer": keras.initializers.serialize(self.bias_initializer),
-        "dropout": self.dropout,
-        "recurrent_dropout": self.recurrent_dropout,
-        "return_sequences": self.return_sequences,
-        "return_state": self.return_state,
-        "stateful": self.stateful,
-        "reset_after": self.reset_after,
-        "fused": self.fused,
-      }
-    )
-    return config
 
 
 # ==============================================================================
@@ -1054,63 +719,81 @@ for label, values in (
 #     results, custom_gru_keras_tflite and keras_gru_keras_tflite, are
 #     analyzed in Sections 13 and 14, run with TFLite in Sections 17 and 18
 #     and run with TFLM in Sections 21 and 22.
+# Each converted model is also saved to its own fixed file in /tmp
+# (CUSTOM_GRU_TFLITE_FILE, CUSTOM_GRU_KERAS_TFLITE_FILE, KERAS_GRU_TFLITE_FILE,
+# KERAS_GRU_KERAS_TFLITE_FILE), which the Analyzer runs read.
 # ==============================================================================
 
 custom_gru_tflite, custom_gru_keras_tflite = save_and_convert(
-  custom_gru_model, CUSTOM_GRU_MODEL_FILE
+  custom_gru_model,
+  CUSTOM_GRU_MODEL_FILE,
+  CUSTOM_GRU_TFLITE_FILE,
+  CUSTOM_GRU_KERAS_TFLITE_FILE,
 )
 keras_gru_tflite, keras_gru_keras_tflite = save_and_convert(
-  keras_gru_model, KERAS_GRU_MODEL_FILE
+  keras_gru_model,
+  KERAS_GRU_MODEL_FILE,
+  KERAS_GRU_TFLITE_FILE,
+  KERAS_GRU_KERAS_TFLITE_FILE,
 )
 
 
 # ==============================================================================
 # Section 11: Analyze the converted CustomGRU model
 #
-# Prints the structure of the CustomGRU model converted with
-# from_concrete_functions(), custom_gru_tflite (Section 10), with
-# tf.lite.experimental.Analyzer: its subgraphs (the main graph plus a
-# condition and a body subgraph for each GRU layer's WHILE loop), the TFLite
-# operations in each subgraph with their input and output tensors, and the
-# model's tensor and buffer sizes.
+# Prints the name of the file that the CustomGRU model converted with
+# from_concrete_functions(), custom_gru_tflite, was saved to
+# (CUSTOM_GRU_TFLITE_FILE, Section 10), then the structure of the model in
+# that file, with tf.lite.experimental.Analyzer: its subgraphs (the main graph
+# plus a condition and a body subgraph for each GRU layer's WHILE loop, or a
+# single subgraph when the layers are fused), the TFLite operations in each
+# subgraph with their input and output tensors, and the model's tensor and
+# buffer sizes.
 # ==============================================================================
 
-tf.lite.experimental.Analyzer.analyze(model_content=custom_gru_tflite)
+print(f"Analyzing {CUSTOM_GRU_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(model_path=CUSTOM_GRU_TFLITE_FILE)
 
 
 # ==============================================================================
 # Section 12: Analyze the converted keras.layers.GRU model
 #
-# Prints the structure of the keras.layers.GRU model converted with
-# from_concrete_functions(), keras_gru_tflite (Section 10), with
-# tf.lite.experimental.Analyzer, in the same form as Section 11.
+# Prints the name of the file that the keras.layers.GRU model converted with
+# from_concrete_functions(), keras_gru_tflite, was saved to
+# (KERAS_GRU_TFLITE_FILE, Section 10), then the structure of the model in that
+# file, with tf.lite.experimental.Analyzer, in the same form as Section 11.
 # ==============================================================================
 
-tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_tflite)
+print(f"Analyzing {KERAS_GRU_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_TFLITE_FILE)
 
 
 # ==============================================================================
 # Section 13: Analyze the from_keras_model() CustomGRU model
 #
-# Prints the structure of the CustomGRU model converted with
-# tf.lite.TFLiteConverter.from_keras_model(), custom_gru_keras_tflite
-# (Section 10), with tf.lite.experimental.Analyzer, in the same form as
-# Section 11.
+# Prints the name of the file that the CustomGRU model converted with
+# tf.lite.TFLiteConverter.from_keras_model(), custom_gru_keras_tflite, was
+# saved to (CUSTOM_GRU_KERAS_TFLITE_FILE, Section 10), then the structure of
+# the model in that file, with tf.lite.experimental.Analyzer, in the same form
+# as Section 11.
 # ==============================================================================
 
-tf.lite.experimental.Analyzer.analyze(model_content=custom_gru_keras_tflite)
+print(f"Analyzing {CUSTOM_GRU_KERAS_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(model_path=CUSTOM_GRU_KERAS_TFLITE_FILE)
 
 
 # ==============================================================================
 # Section 14: Analyze the from_keras_model() keras.layers.GRU model
 #
-# Prints the structure of the keras.layers.GRU model converted with
-# tf.lite.TFLiteConverter.from_keras_model(), keras_gru_keras_tflite
-# (Section 10), with tf.lite.experimental.Analyzer, in the same form as
-# Section 11.
+# Prints the name of the file that the keras.layers.GRU model converted with
+# tf.lite.TFLiteConverter.from_keras_model(), keras_gru_keras_tflite, was
+# saved to (KERAS_GRU_KERAS_TFLITE_FILE, Section 10), then the structure of
+# the model in that file, with tf.lite.experimental.Analyzer, in the same form
+# as Section 11.
 # ==============================================================================
 
-tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_keras_tflite)
+print(f"Analyzing {KERAS_GRU_KERAS_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_KERAS_TFLITE_FILE)
 
 
 # ==============================================================================
@@ -1121,7 +804,9 @@ tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_keras_tflite)
 # run_with_tflite() (Section 2), and reports with print_interpreter_comparison()
 # (Section 2) the maximum and mean absolute difference between the TFLite
 # outputs and the CustomGRU model's own Keras predictions for x_test,
-# custom_gru_predictions (Section 9).
+# custom_gru_predictions (Section 9). The column headings printed first, with
+# print_interpreter_comparison_header() (Section 2), head the table of the
+# TFLite runs that Sections 16 to 18 add rows to.
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with the kernel from
@@ -1129,6 +814,7 @@ tf.lite.experimental.Analyzer.analyze(model_content=keras_gru_keras_tflite)
 # ==============================================================================
 
 custom_gru_tflite_outputs = run_with_tflite(custom_gru_tflite, x_test)
+print_interpreter_comparison_header()
 print_interpreter_comparison(
   interpreter_name="TFLite",
   tflite_model_name="custom_gru_tflite",
@@ -1217,7 +903,9 @@ print_interpreter_comparison(
 # run_with_tflm() (Section 2), and reports with print_interpreter_comparison()
 # (Section 2) the maximum and mean absolute difference between the TFLM
 # outputs and the CustomGRU model's own Keras predictions for x_test,
-# custom_gru_predictions (Section 9).
+# custom_gru_predictions (Section 9). The column headings printed first, with
+# print_interpreter_comparison_header() (Section 2), head the table of the
+# TFLM runs that Sections 20 to 22 add rows to.
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with TFLM's own GRU
@@ -1225,6 +913,7 @@ print_interpreter_comparison(
 # ==============================================================================
 
 custom_gru_tflm_outputs = run_with_tflm(custom_gru_tflite, x_test)
+print_interpreter_comparison_header()
 print_interpreter_comparison(
   interpreter_name="TFLM",
   tflite_model_name="custom_gru_tflite",
