@@ -43,14 +43,16 @@ fused=True, its _fuse_if_enabled() method wraps that method in
       'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } } ...'))
 so that the TFLite converter can turn it into one "tflm.gru" operation,
 whose six inputs are the input sequence, initial hidden state, kernel,
-recurrent kernel, input bias and recurrent bias. The layer's activation,
-recurrent_activation and reset_after are further attributes in that string,
-which the converter stores as the operation's custom options for the kernels
-to read. The kernels support the linear, relu, sigmoid and tanh activations,
-so a fused layer accepts only those. The recurrent dropout mask
+recurrent kernel, input bias and recurrent bias. The recurrent dropout mask
 is not one of them: recurrent dropout applies only during training, so
 training with recurrent dropout calls the unwrapped _gru_sequence() with the
 mask instead, and the converted (inference) model never needs it.
+
+The layer's activation, recurrent_activation and reset_after are further
+attributes in that string, which the converter stores as the operation's
+custom options for the kernels to read. The kernels support the linear, relu,
+sigmoid and tanh activations, so a fused layer accepts only those.
+
 fused is saved in the layer's config, so a model saved and loaded again
 keeps it.
 
