@@ -303,7 +303,7 @@ def convert_to_tflite(model):
   variables_module = tf.Module()
   variables_module.model_variables = list(concrete_fn.graph.variables)
   converter = tf.lite.TFLiteConverter.from_concrete_functions(
-    [concrete_fn], variables_module
+    [concrete_fn], trackable_obj=variables_module
   )
   converter.target_spec.supported_ops = [tf.lite.OpsSet.TFLITE_BUILTINS]
   # Lower each GRU loop's per-step output write to a DYNAMIC_UPDATE_SLICE
