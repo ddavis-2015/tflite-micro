@@ -40,10 +40,14 @@ method, _gru_sequence(), which receives the weights as tensor arguments
 rather than reading the layer's variables. When the layer is created with
 fused=True, its _fuse_if_enabled() method wraps that method in
   tf.function(experimental_implements=(
-      'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } }'))
+      'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } } ...'))
 so that the TFLite converter can turn it into one "tflm.gru" operation,
 whose six inputs are the input sequence, initial hidden state, kernel,
-recurrent kernel, input bias and recurrent bias. The recurrent dropout mask
+recurrent kernel, input bias and recurrent bias. The layer's activation,
+recurrent_activation and reset_after are further attributes in that string,
+which the converter stores as the operation's custom options for the kernels
+to read. The kernels support the linear, relu, sigmoid and tanh activations,
+so a fused layer accepts only those. The recurrent dropout mask
 is not one of them: recurrent dropout applies only during training, so
 training with recurrent dropout calls the unwrapped _gru_sequence() with the
 mask instead, and the converted (inference) model never needs it.
@@ -72,6 +76,17 @@ import os
 import ai_edge_litert  # noqa: F401
 import keras
 import tensorflow as tf
+
+# The activations that the "tflm.gru" kernels support, with the values that the
+# operation's attributes store them as: those of the TfLiteFusedActivation enum
+# (tensorflow/lite/micro/builtin_op_data.h). The kernels' list of them is
+# IsSupportedGruActivation() in tensorflow/lite/micro/kernels/gru_helper.cc.
+_FUSED_ACTIVATIONS = {
+  keras.activations.linear: 0,  # kTfLiteActNone
+  keras.activations.relu: 1,  # kTfLiteActRelu
+  keras.activations.tanh: 4,  # kTfLiteActTanh
+  keras.activations.sigmoid: 6,  # kTfLiteActSigmoid
+}
 
 # Name of the function in the plugin library that adds the "tflm.gru" kernel to
 # a LiteRT interpreter's op resolver, for InterpreterWithCustomOps'
@@ -257,15 +272,44 @@ class CustomGRU(keras.layers.Layer):
     self._gru_sequence_without_dropout; the result is stored as
     self._gru_sequence_fn, which call() uses whenever there is no recurrent
     dropout mask. Each layer gets its own wrapped function, so fused and
-    unfused layers can be mixed.
+    unfused layers, and fused layers with different settings, can be mixed.
+
+    The layer settings that the "tflm.gru" kernels cannot tell from the
+    operation's tensors are attributes of the operation. The TFLite converter
+    stores every attribute but tfl_fusable_op in the operation's custom
+    options, a flexbuffer map with the attribute names as its keys. The TFLM
+    kernel reads the options by their position in the alphabetical order of the
+    names, so it must be updated if an attribute is added or renamed.
+
+    Raises:
+      ValueError: an activation is not one that the kernels support.
     """
     if not self.fused:
       return gru_sequence_fn
+    activation = self._fused_activation("activation")
+    recurrent_activation = self._fused_activation("recurrent_activation")
+    reset_after = "true" if self.reset_after else "false"
     return tf.function(
       experimental_implements=(
-        'name: "tflm.gru" attr {key: "tfl_fusable_op" value { b: true } }'
+        'name: "tflm.gru" '
+        'attr {key: "tfl_fusable_op" value { b: true } } '
+        f'attr {{key: "activation" value {{ i: {activation} }} }} '
+        'attr {key: "recurrent_activation" '
+        f"value {{ i: {recurrent_activation} }} }} "
+        f'attr {{key: "reset_after" value {{ b: {reset_after} }} }}'
       )
     )(gru_sequence_fn)
+
+  def _fused_activation(self, name):
+    """Returns the _FUSED_ACTIVATIONS value of the activation attribute name."""
+    activation = getattr(self, name)
+    if activation not in _FUSED_ACTIVATIONS:
+      supported = ", ".join(sorted(f.__name__ for f in _FUSED_ACTIVATIONS))
+      raise ValueError(
+        f"CustomGRU with fused=True supports only these activations: "
+        f"{supported}; got {name}={keras.activations.serialize(activation)}"
+      )
+    return _FUSED_ACTIVATIONS[activation]
 
   def _gru_sequence_without_dropout(
     self, inputs, h0, kernel, recurrent_kernel, input_bias, recurrent_bias

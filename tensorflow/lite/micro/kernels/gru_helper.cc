@@ -76,21 +76,25 @@ void TransposeToTimeMajor(const float* input, int batch_size, int time_steps,
 }
 
 // Applies activation in place to size contiguous values.
-void ApplyActivation(GruActivation activation, int size, float* data) {
+void ApplyActivation(TfLiteFusedActivation activation, int size, float* data) {
   const RuntimeShape shape(1, size);
   switch (activation) {
-    case GruActivation::kLinear:
+    case kTfLiteActNone:
       break;
-    case GruActivation::kRelu:
+    case kTfLiteActRelu:
       for (int i = 0; i < size; ++i) {
         data[i] = data[i] > 0.0f ? data[i] : 0.0f;
       }
       break;
-    case GruActivation::kSigmoid:
+    case kTfLiteActSigmoid:
       reference_ops::Logistic(shape, data, shape, data);
       break;
-    case GruActivation::kTanh:
+    case kTfLiteActTanh:
       reference_ops::Tanh(shape, data, shape, data);
+      break;
+    default:
+      // Not supported: see IsSupportedGruActivation().
+      TFLITE_DCHECK(false);
       break;
   }
 }
@@ -116,6 +120,18 @@ int InputProjectionScratchSize(const GruParams& params) {
 }
 
 }  // namespace
+
+bool IsSupportedGruActivation(int activation) {
+  switch (activation) {
+    case kTfLiteActNone:
+    case kTfLiteActRelu:
+    case kTfLiteActTanh:
+    case kTfLiteActSigmoid:
+      return true;
+    default:
+      return false;
+  }
+}
 
 size_t GruStepScratchBufferSize(const GruParams& params) {
   // Recurrent projection, (batch_size, 3 * U). When reset_after is false,

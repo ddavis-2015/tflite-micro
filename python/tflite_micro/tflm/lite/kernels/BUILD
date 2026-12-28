@@ -26,9 +26,15 @@ cc_library(
         "tflite/schema/schema_generated.h",
         "tflite/util.h",
     ],
-    # Keeps the functions of misc_utils.cc private to the plugin, so that they
-    # are not mixed up with those of another TFLite runtime in the process.
-    copts = ["-fvisibility=hidden"],
+    copts = [
+        # As for the TFLM kernels: flexbuffers.h then needs nothing from the
+        # compiled FlatBuffers library, only its headers.
+        "-DFLATBUFFERS_LOCALE_INDEPENDENT=0",
+        # Keeps the functions of misc_utils.cc private to the plugin, so that
+        # they are not mixed up with those of another TFLite runtime in the
+        # process.
+        "-fvisibility=hidden",
+    ],
     includes = ["."],
     # Keeps the RegisterTflmGru() plugin entry point, which nothing in the
     # build calls, in libtflm_ops_plugin.so.

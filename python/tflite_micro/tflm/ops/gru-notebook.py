@@ -84,6 +84,8 @@ FUSED = True
 # keras.layers.GRU defaults, spelled out so they are easy to change. Each
 # layer's return_sequences is set by the model builder instead: every layer
 # except the last returns the full sequence, so the next layer can use it.
+# Fused CustomGRU layers (FUSED, above) support only the linear, relu, sigmoid
+# and tanh activations.
 GRU_LAYER_PARAMS = {
   "units": 16,
   "activation": "tanh",

@@ -58,6 +58,7 @@ tflm_cc_library(
     hdrs = ["gru_helper.h"],
     visibility = [":tflite_micro"],
     deps = [
+        "//tensorflow/lite/micro:builtin_op_data",
         "//tensorflow/lite/micro/kernels/internal:compatibility",
         "//tensorflow/lite/micro/kernels/internal:reference_base",
         "//tensorflow/lite/micro/kernels/internal:types",

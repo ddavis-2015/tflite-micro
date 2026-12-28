@@ -24,19 +24,25 @@ limitations under the License.
 //   2 kernel:           (input_size, 3 * units), Keras layout
 //   3 recurrent kernel: (units, 3 * units), Keras layout
 //   4 input bias:       (3 * units)
-//   5 recurrent bias:   (3 * units)
+//   5 recurrent bias:   (3 * units), not used when reset_after is false
 // Outputs:
 //   0 output:           (batch_size, time_steps, units) when the layer returns
 //                       sequences, else (batch_size, units)
 //   1 final state:      (batch_size, units)
 //
-// The operation has no custom options, so the layer settings that do not
-// show in the tensor shapes are fixed at the Keras defaults: reset_after is
-// true, the activation is tanh and the recurrent activation is sigmoid.
+// Custom options, a flexbuffer map made by the TFLite converter from the
+// attributes that CustomGRU gives the operation:
+//   activation:           TfLiteFusedActivation value (int)
+//   recurrent_activation: TfLiteFusedActivation value (int)
+//   reset_after:          bool
+// The activations can be linear (kTfLiteActNone), relu, tanh or sigmoid.
+//
 // return_sequences is taken from the rank of output 0. TFLM cannot resize
 // tensors, so the output shapes in the model must be static and match the
 // input shapes. Float32 only.
 
+#include "tensorflow/lite/micro/builtin_op_data.h"
+#include "tensorflow/lite/micro/flatbuffer_utils.h"
 #include "tensorflow/lite/micro/kernels/gru_helper.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_common.h"
@@ -59,6 +65,13 @@ constexpr int kGruOutputTensor = 0;
 constexpr int kGruFinalStateTensor = 1;
 constexpr int kGruNumOutputs = 2;
 
+// Indices of the custom options in the flexbuffer map's values, which are in
+// the alphabetical order of their keys.
+constexpr int kGruActivationIndex = 0;           // "activation"
+constexpr int kGruRecurrentActivationIndex = 1;  // "recurrent_activation"
+constexpr int kGruResetAfterIndex = 2;           // "reset_after"
+constexpr int kGruNumOptions = 3;
+
 struct OpDataGru {
   GruParams params;
   // Index of the GruSequence() scratch buffer, requested in GruPrepare().
@@ -78,8 +91,39 @@ bool HasDims(const TfLiteTensor* tensor, int num_dims, const int* dims) {
   return true;
 }
 
-// Checks the types and shapes of the operation's tensors and sets params from
-// them.
+// Sets the layer settings in params from the operation's custom options.
+TfLiteStatus ParseGruOptions(const char* buffer, size_t length,
+                             GruParams* params) {
+  if (buffer == nullptr || length == 0) {
+    MicroPrintf("GRU has no custom options");
+    return kTfLiteError;
+  }
+  const FlexbufferWrapper options(reinterpret_cast<const uint8_t*>(buffer),
+                                  length);
+  if (options.size() != kGruNumOptions) {
+    MicroPrintf("GRU has %d custom options, not %d",
+                static_cast<int>(options.size()), kGruNumOptions);
+    return kTfLiteError;
+  }
+
+  const int activation = options.ElementAsInt32(kGruActivationIndex);
+  const int recurrent_activation =
+      options.ElementAsInt32(kGruRecurrentActivationIndex);
+  if (!IsSupportedGruActivation(activation) ||
+      !IsSupportedGruActivation(recurrent_activation)) {
+    MicroPrintf("GRU doesn't support activation %d, recurrent activation %d",
+                activation, recurrent_activation);
+    return kTfLiteError;
+  }
+  params->activation = static_cast<TfLiteFusedActivation>(activation);
+  params->recurrent_activation =
+      static_cast<TfLiteFusedActivation>(recurrent_activation);
+  params->reset_after = options.ElementAsBool(kGruResetAfterIndex);
+  return kTfLiteOk;
+}
+
+// Checks the types and shapes of the operation's tensors and sets the sizes
+// and return_sequences in params from them.
 TfLiteStatus SetGruParams(TfLiteContext* context,
                           const TfLiteTensor* const* inputs,
                           const TfLiteTensor* const* outputs,
@@ -144,18 +188,20 @@ TfLiteStatus SetGruParams(TfLiteContext* context,
   params->time_steps = time_steps;
   params->input_size = input_size;
   params->units = units;
-  params->activation = GruActivation::kTanh;
-  params->recurrent_activation = GruActivation::kSigmoid;
-  params->reset_after = true;
   params->return_sequences = return_sequences;
   return kTfLiteOk;
 }
 
 void* GruInit(TfLiteContext* context, const char* buffer, size_t length) {
-  // The operation has no custom options to parse from 'buffer'. Allocate the
-  // object that carries the layer settings from GruPrepare() to GruEval().
   MicroContext* micro_context = GetMicroContext(context);
-  return micro_context->AllocatePersistentBuffer(sizeof(OpDataGru));
+  OpDataGru* data = static_cast<OpDataGru*>(
+      micro_context->AllocatePersistentBuffer(sizeof(OpDataGru)));
+  if (data == nullptr ||
+      ParseGruOptions(buffer, length, &data->params) != kTfLiteOk) {
+    // GruInit() cannot return an error, so GruPrepare() reports it.
+    return nullptr;
+  }
+  return data;
 }
 
 TfLiteStatus GruPrepare(TfLiteContext* context, TfLiteNode* node) {

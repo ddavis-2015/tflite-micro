@@ -32,27 +32,22 @@ limitations under the License.
 
 #include <cstddef>
 
+#include "tensorflow/lite/micro/builtin_op_data.h"
+
 namespace tflite {
 namespace micro {
-
-// Activation functions supported for the GRU activation (candidate hidden
-// state) and recurrent activation (update and reset gates).
-enum class GruActivation {
-  kLinear,
-  kRelu,
-  kSigmoid,
-  kTanh,
-};
 
 struct GruParams {
   int batch_size;
   int time_steps;
   int input_size;
   int units;
-  // Keras default: kTanh.
-  GruActivation activation;
-  // Keras default: kSigmoid.
-  GruActivation recurrent_activation;
+  // Activation of the candidate hidden state. Must be supported (see
+  // IsSupportedGruActivation()). Keras default: kTfLiteActTanh.
+  TfLiteFusedActivation activation;
+  // Activation of the update and reset gates. Must be supported (see
+  // IsSupportedGruActivation()). Keras default: kTfLiteActSigmoid.
+  TfLiteFusedActivation recurrent_activation;
   // When true, the reset gate is applied after the recurrent matrix multiply
   // (Keras default). When false, the reset gate is applied to the hidden
   // state before the multiply, and recurrent_bias is not used.
@@ -61,6 +56,12 @@ struct GruParams {
   // otherwise only the last hidden state is.
   bool return_sequences;
 };
+
+// Returns true if activation is the value of a TfLiteFusedActivation that the
+// GRU supports: kTfLiteActNone (linear), kTfLiteActRelu, kTfLiteActTanh or
+// kTfLiteActSigmoid. Takes an int so that a value read from a model can be
+// checked before it is converted to the enum.
+bool IsSupportedGruActivation(int activation);
 
 // Size in bytes of the scratch buffer that GruStep() needs.
 size_t GruStepScratchBufferSize(const GruParams& params);

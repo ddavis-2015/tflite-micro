@@ -30,15 +30,19 @@ limitations under the License.
 //   2 kernel:           (input_size, 3 * units), Keras layout
 //   3 recurrent kernel: (units, 3 * units), Keras layout
 //   4 input bias:       (3 * units)
-//   5 recurrent bias:   (3 * units)
+//   5 recurrent bias:   (3 * units), not used when reset_after is false
 // Outputs:
 //   0 output:           (batch_size, time_steps, units) when the layer returns
 //                       sequences, else (batch_size, units)
 //   1 final state:      (batch_size, units)
 //
-// The operation has no custom options, so the layer settings that do not
-// show in the tensor shapes are fixed at the Keras defaults: reset_after is
-// true, the activation is tanh and the recurrent activation is sigmoid.
+// Custom options, a flexbuffer map made by the TFLite converter from the
+// attributes that CustomGRU gives the operation:
+//   activation:           TfLiteFusedActivation value (int)
+//   recurrent_activation: TfLiteFusedActivation value (int)
+//   reset_after:          bool
+// The activations can be linear (kTfLiteActNone), relu, tanh or sigmoid.
+//
 // return_sequences is taken from the rank of output 0. Float32 only.
 
 #include <stddef.h>
@@ -46,16 +50,25 @@ limitations under the License.
 
 #include <vector>
 
-#include "tensorflow/lite/micro/kernels/gru_helper.h"
+#include "flatbuffers/flexbuffers.h"
 #include "tflite/builtin_ops.h"
 #include "tflite/c/c_api_opaque.h"
 #include "tflite/c/common.h"
 #include "tflite/mutable_op_resolver.h"
 
-namespace tflite {
+// gru_helper.h includes TFLM's copies of the TFLite C definitions, which are in
+// namespace tflite::micro. For the unqualified names here to be LiteRT's own,
+// the LiteRT headers must come first and this kernel must not be in namespace
+// tflite.
+// clang-format off
+#include "tensorflow/lite/micro/kernels/gru_helper.h"
+// clang-format on
+
 namespace tflm_ops {
 namespace lite {
 namespace {
+
+namespace micro = ::tflite::micro;
 
 constexpr char kGruOpName[] = "tflm.gru";
 constexpr int kGruOpVersion = 1;
@@ -90,9 +103,54 @@ TfLiteStatus ResizeTensor(TfLiteOpaqueContext* context,
   return TfLiteOpaqueContextResizeTensor(context, tensor, shape);
 }
 
-void* Init(TfLiteOpaqueContext* /*context*/, const char* /*buffer*/,
-           size_t /*length*/) {
-  return new OpData;
+// Sets the layer settings in params from the operation's custom options.
+TfLiteStatus ParseOptions(TfLiteOpaqueContext* context, const char* buffer,
+                          size_t length, micro::GruParams* params) {
+  if (buffer == nullptr || length == 0) {
+    TF_LITE_OPAQUE_KERNEL_LOG(context, "tflm.gru has no custom options");
+    return kTfLiteError;
+  }
+  const flexbuffers::Map options =
+      flexbuffers::GetRoot(reinterpret_cast<const uint8_t*>(buffer), length)
+          .AsMap();
+  const flexbuffers::Reference activation_option = options["activation"];
+  const flexbuffers::Reference recurrent_activation_option =
+      options["recurrent_activation"];
+  const flexbuffers::Reference reset_after_option = options["reset_after"];
+  if (activation_option.IsNull() || recurrent_activation_option.IsNull() ||
+      reset_after_option.IsNull()) {
+    TF_LITE_OPAQUE_KERNEL_LOG(
+        context,
+        "tflm.gru needs the custom options activation, recurrent_activation "
+        "and reset_after");
+    return kTfLiteError;
+  }
+
+  const int activation = activation_option.AsInt32();
+  const int recurrent_activation = recurrent_activation_option.AsInt32();
+  if (!micro::IsSupportedGruActivation(activation) ||
+      !micro::IsSupportedGruActivation(recurrent_activation)) {
+    TF_LITE_OPAQUE_KERNEL_LOG(
+        context,
+        "tflm.gru does not support activation %d, recurrent activation %d",
+        activation, recurrent_activation);
+    return kTfLiteError;
+  }
+  params->activation = static_cast<micro::TfLiteFusedActivation>(activation);
+  params->recurrent_activation =
+      static_cast<micro::TfLiteFusedActivation>(recurrent_activation);
+  params->reset_after = reset_after_option.AsBool();
+  return kTfLiteOk;
+}
+
+void* Init(TfLiteOpaqueContext* context, const char* buffer, size_t length) {
+  OpData* data = new OpData;
+  if (ParseOptions(context, buffer, length, &data->params) != kTfLiteOk) {
+    // Init() cannot return an error, so Prepare() reports it.
+    delete data;
+    return nullptr;
+  }
+  return data;
 }
 
 void Free(TfLiteOpaqueContext* /*context*/, void* buffer) {
@@ -169,9 +227,6 @@ TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
   params.time_steps = time_steps;
   params.input_size = input_size;
   params.units = units;
-  params.activation = micro::GruActivation::kTanh;
-  params.recurrent_activation = micro::GruActivation::kSigmoid;
-  params.reset_after = true;
   params.return_sequences = return_sequences;
 
   data->scratch.resize(micro::GruSequenceScratchBufferSize(params) /
@@ -249,7 +304,6 @@ const TfLiteRegistration* Register_GRU() {
 }  // namespace
 }  // namespace lite
 }  // namespace tflm_ops
-}  // namespace tflite
 
 // Plugin entry point: adds the "tflm.gru" kernel to the interpreter's op
 // resolver. Python's InterpreterWithCustomOps calls it when its name is
@@ -260,7 +314,6 @@ extern "C" __attribute__((visibility("default"))) void RegisterTflmGru(
     uintptr_t resolver_ptr) {
   // LiteRT does not export AddCustom(): misc_utils.cc defines it.
   reinterpret_cast<tflite::MutableOpResolver*>(resolver_ptr)
-      ->AddCustom(tflite::tflm_ops::lite::kGruOpName,
-                  tflite::tflm_ops::lite::Register_GRU(),
-                  tflite::tflm_ops::lite::kGruOpVersion);
+      ->AddCustom(tflm_ops::lite::kGruOpName, tflm_ops::lite::Register_GRU(),
+                  tflm_ops::lite::kGruOpVersion);
 }
