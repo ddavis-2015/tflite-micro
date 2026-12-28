@@ -58,7 +58,6 @@ namespace {
 // and the kernel must ignore its recurrent bias input. The values were printed
 // with 8 significant digits.
 
-int kInputDims[] = {3, 2, 3, 2};
 int kStateDims[] = {2, 2, 2};
 int kKernelDims[] = {2, 2, 6};
 int kRecurrentKernelDims[] = {2, 2, 6};
@@ -153,24 +152,27 @@ GruOptions MakeOptions(int activation, int recurrent_activation,
 
 // Runs the GRU kernel on the test data with the given custom options.
 // output_dims_data is the shape of output 0; the final state is written to
-// final_state_data. Returns the status of InitAndPrepare(), or of Invoke() if
-// preparation succeeded.
+// final_state_data. With batch_size 1, only the first batch of the test data is
+// used. Returns the status of InitAndPrepare(), or of Invoke() if preparation
+// succeeded.
 TfLiteStatus RunGru(const char* options, size_t options_size,
                     int* output_dims_data, float* output_data,
-                    float* final_state_data) {
+                    float* final_state_data, int batch_size = 2) {
+  int input_dims_data[] = {3, batch_size, 3, 2};
+  int state_dims_data[] = {2, batch_size, 2};
   constexpr int inputs_size = 6;
   constexpr int outputs_size = 2;
   constexpr int tensors_size = inputs_size + outputs_size;
   TfLiteTensor tensors[tensors_size] = {
-      CreateTensor(kInputData, IntArrayFromInts(kInputDims)),
-      CreateTensor(kInitialStateData, IntArrayFromInts(kStateDims)),
+      CreateTensor(kInputData, IntArrayFromInts(input_dims_data)),
+      CreateTensor(kInitialStateData, IntArrayFromInts(state_dims_data)),
       CreateTensor(kKernelData, IntArrayFromInts(kKernelDims)),
       CreateTensor(kRecurrentKernelData,
                    IntArrayFromInts(kRecurrentKernelDims)),
       CreateTensor(kInputBiasData, IntArrayFromInts(kBiasDims)),
       CreateTensor(kRecurrentBiasData, IntArrayFromInts(kBiasDims)),
       CreateTensor(output_data, IntArrayFromInts(output_dims_data)),
-      CreateTensor(final_state_data, IntArrayFromInts(kStateDims)),
+      CreateTensor(final_state_data, IntArrayFromInts(state_dims_data)),
   };
 
   int inputs_array_data[] = {6, 0, 1, 2, 3, 4, 5};
@@ -192,11 +194,11 @@ TfLiteStatus RunGru(const char* options, size_t options_size,
 
 // Runs the GRU kernel with the custom options for the Keras defaults.
 TfLiteStatus RunDefaultGru(int* output_dims_data, float* output_data,
-                           float* final_state_data) {
+                           float* final_state_data, int batch_size = 2) {
   const GruOptions options =
       MakeOptions(kTfLiteActTanh, kTfLiteActSigmoid, /*reset_after=*/true);
   return RunGru(options.data, kOptionsSize, output_dims_data, output_data,
-                final_state_data);
+                final_state_data, batch_size);
 }
 
 // Runs the GRU kernel, returning sequences, with the given layer settings and
@@ -258,6 +260,28 @@ TEST(GruTest, LastOutputFloat) {
   }
 }
 
+// With one batch, GruSequence() uses the input as is instead of transposing it
+// to time-major. Batches are independent, so the expected outputs are those of
+// the first batch of the test data; keras.layers.GRU gives the same values when
+// it is run on that batch alone.
+TEST(GruTest, BatchSizeOneFloat) {
+  int sequence_dims[] = {3, 1, 3, 2};
+  float output_data[6];
+  float final_state_data[2];
+  ASSERT_EQ(kTfLiteOk,
+            tflite::testing::RunDefaultGru(sequence_dims, output_data,
+                                           final_state_data, /*batch_size=*/1));
+
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_NEAR(tflite::testing::kGoldenSequence[i], output_data[i],
+                tflite::testing::kTolerance);
+  }
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], final_state_data[i],
+                tflite::testing::kTolerance);
+  }
+}
+
 // A sequence output whose time dimension the converter left unknown is stored
 // in the model as 1; TFLM cannot resize it, so the kernel must reject it.
 TEST(GruTest, UnknownTimeDimensionFails) {
@@ -286,15 +310,25 @@ TEST(GruTest, ReluLinearActivationsFloat) {
                                    tflite::testing::kGoldenReluLinear);
 }
 
+// Each activation is checked with the other one supported.
 TEST(GruTest, UnsupportedActivationFails) {
-  const tflite::testing::GruOptions options = tflite::testing::MakeOptions(
-      kTfLiteActTanh, kTfLiteActRelu6, /*reset_after=*/true);
   float output_data[4];
   float final_state_data[4];
+  const tflite::testing::GruOptions bad_activation =
+      tflite::testing::MakeOptions(kTfLiteActRelu6, kTfLiteActSigmoid,
+                                   /*reset_after=*/true);
   EXPECT_EQ(kTfLiteError,
-            tflite::testing::RunGru(options.data, tflite::testing::kOptionsSize,
-                                    tflite::testing::kStateDims, output_data,
-                                    final_state_data));
+            tflite::testing::RunGru(
+                bad_activation.data, tflite::testing::kOptionsSize,
+                tflite::testing::kStateDims, output_data, final_state_data));
+
+  const tflite::testing::GruOptions bad_recurrent_activation =
+      tflite::testing::MakeOptions(kTfLiteActTanh, kTfLiteActRelu6,
+                                   /*reset_after=*/true);
+  EXPECT_EQ(kTfLiteError,
+            tflite::testing::RunGru(
+                bad_recurrent_activation.data, tflite::testing::kOptionsSize,
+                tflite::testing::kStateDims, output_data, final_state_data));
 }
 
 // Models converted before the operation had these options store an empty

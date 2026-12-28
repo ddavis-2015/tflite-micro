@@ -1068,6 +1068,18 @@ tflm_cc_test(
 )
 
 tflm_cc_test(
+    name = "gru_helper_test",
+    srcs = [
+        "gru_helper_test.cc",
+    ],
+    deps = [
+        ":gru_helper",
+        "//tensorflow/lite/micro:builtin_op_data",
+        "//tensorflow/lite/micro/testing:micro_test",
+    ],
+)
+
+tflm_cc_test(
     name = "gru_test",
     srcs = [
         "gru_test.cc",
