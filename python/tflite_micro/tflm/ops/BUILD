@@ -13,7 +13,7 @@ tflm_py_binary(
         "gru.py",
         "gru-notebook.py",
     ],
-    # The "tflm.gru" LiteRT kernel plugin, loaded by the script.
+    # The "tflm.gru" LiteRT kernel plugin, loaded by gru.py when it is imported.
     data = ["//python/tflite_micro/tflm/lite/kernels:libtflm_ops_plugin.so"],
     main = "gru-notebook.py",
     python_version = "3.11",

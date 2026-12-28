@@ -5,16 +5,15 @@
 # shared by the sections below.
 # ==============================================================================
 
-import ctypes
-import importlib.metadata
-import os
-
 import keras
 import numpy as np
 import tensorflow as tf
 from ai_edge_litert.interpreter import InterpreterWithCustomOps
 from tflite_micro.python.tflite_micro import runtime as tflm_runtime
-from tflite_micro.python.tflite_micro.tflm.ops.gru import CustomGRU
+from tflite_micro.python.tflite_micro.tflm.ops.gru import (
+  TFLM_OPS_REGISTERER as GRU_REGISTRATION,
+  CustomGRU,
+)
 
 # Seed for the random number generator that creates the example data
 # (Section 6), so the data is the same on every run. Also seeds the Keras
@@ -75,36 +74,11 @@ KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
 # the TFLite converter can replace it with a single "tflm.gru" custom
 # operation.
 # A model converted with fused layers needs a "tflm.gru" kernel to run: the
-# LiteRT runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library,
-# and the TFLM runs (Sections 19 and 21) from TFLM's own GRU kernel
-# (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python interpreter
-# registers.
+# LiteRT runs (Sections 15 and 17) get it from the kernel plugin library that
+# importing gru.py loads, and the TFLM runs (Sections 19 and 21) from TFLM's
+# own GRU kernel (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python
+# interpreter registers.
 FUSED = True
-
-# Plugin library with the LiteRT kernel for the "tflm.gru" custom operation
-# (python/tflite_micro/tflm/lite/kernels, built by Bazel as a data dependency
-# of this script), and the name of the function in it that adds the kernel to
-# a LiteRT interpreter's op resolver. The library is loaded with RTLD_GLOBAL,
-# so the interpreter (Section 2, run_with_litert()) can find the function by
-# name, and after ai_edge_litert is imported, which loads the libLiteRt.so
-# library that provides the LiteRT runtime functions the plugin calls.
-# The plugin adds the kernel to an object that belongs to LiteRT, so it works
-# only with the LiteRT version its headers (third_party/litert_c_headers) are
-# from, and could corrupt memory with any other. That version is checked before
-# the plugin is loaded.
-TFLM_OPS_PLUGIN = os.path.join(
-  os.path.dirname(os.path.abspath(__file__)),
-  "../lite/kernels/libtflm_ops_plugin.so",
-)
-TFLM_OPS_REGISTERER = "RegisterTflmGru"
-TFLM_OPS_LITERT_VERSION = "2.5.0"
-litert_version = importlib.metadata.version("ai-edge-litert")
-if litert_version != TFLM_OPS_LITERT_VERSION:
-  raise RuntimeError(
-    f"{os.path.basename(TFLM_OPS_PLUGIN)} needs ai-edge-litert "
-    f"{TFLM_OPS_LITERT_VERSION}, but {litert_version} is installed"
-  )
-ctypes.CDLL(TFLM_OPS_PLUGIN, mode=ctypes.RTLD_GLOBAL)
 
 # Parameters given to every GRU layer of the example models. These are the
 # keras.layers.GRU defaults, spelled out so they are easy to change. Each
@@ -423,8 +397,8 @@ def run_with_litert(tflite_model, inputs):
 
   The interpreter is LiteRT's (ai_edge_litert, pinned to 2.5.0 in
   gru_notebook_requirements.in), created as InterpreterWithCustomOps with the
-  TFLM_OPS_REGISTERER function of the TFLM_OPS_PLUGIN library, so it can also
-  run models with "tflm.gru" custom operations.
+  GRU_REGISTRATION function of the kernel plugin library that importing gru.py
+  loads, so it can also run models with "tflm.gru" custom operations.
 
   Args:
     tflite_model: a TFLite flatbuffer, as bytes.
@@ -434,7 +408,7 @@ def run_with_litert(tflite_model, inputs):
     The model's outputs for all samples, stacked into one numpy array.
   """
   interpreter = InterpreterWithCustomOps(
-    model_content=tflite_model, custom_op_registerers=[TFLM_OPS_REGISTERER]
+    model_content=tflite_model, custom_op_registerers=[GRU_REGISTRATION]
   )
   interpreter.allocate_tensors()
   input_details = interpreter.get_input_details()[0]
@@ -822,7 +796,7 @@ tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_KERAS_TFLITE_FILE)
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with the kernel from
-# the TFLM_OPS_PLUGIN library (Section 1).
+# the plugin library loaded by gru.py (Section 1).
 # ==============================================================================
 
 custom_gru_litert_outputs = run_with_litert(custom_gru_tflite, x_test)
@@ -869,7 +843,7 @@ print_interpreter_comparison(
 # and the CustomGRU model's own Keras predictions for x_test,
 # custom_gru_predictions (Section 9).
 #
-# Fused layers run with the TFLM_OPS_PLUGIN kernel, as in Section 15.
+# Fused layers run with the plugin library's kernel, as in Section 15.
 # ==============================================================================
 
 custom_gru_keras_litert_outputs = run_with_litert(

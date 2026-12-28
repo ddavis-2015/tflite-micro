@@ -52,12 +52,66 @@ keeps it.
 
 The layer is used by python/tflite_micro/tflm/ops/gru-notebook.py. Converted
 models with "tflm.gru" operations run with the TFLM kernel
-(tensorflow/lite/micro/kernels/gru.cc) and the TFLite plugin kernel
+(tensorflow/lite/micro/kernels/gru.cc) and the LiteRT plugin kernel
 (python/tflite_micro/tflm/lite/kernels/gru.cc).
+
+Importing this module loads the LiteRT plugin library, so that converted
+models can then be run with
+  ai_edge_litert.interpreter.InterpreterWithCustomOps(
+      ..., custom_op_registerers=[TFLM_OPS_REGISTERER])
+The import fails if the installed LiteRT is not the version that the plugin
+was built for.
 """
 
+import ctypes
+import importlib.metadata
+import os
+
+# Not used by name: importing it loads the libLiteRt.so library that provides
+# the LiteRT runtime functions the plugin library calls.
+import ai_edge_litert  # noqa: F401
 import keras
 import tensorflow as tf
+
+# Name of the function in the plugin library that adds the "tflm.gru" kernel to
+# a LiteRT interpreter's op resolver, for InterpreterWithCustomOps'
+# custom_op_registerers.
+TFLM_OPS_REGISTERER = "RegisterTflmGru"
+
+# Plugin library with the LiteRT kernel for the "tflm.gru" custom operation
+# (python/tflite_micro/tflm/lite/kernels, built by Bazel as a data dependency
+# of the targets that use this module).
+_TFLM_OPS_PLUGIN = os.path.join(
+  os.path.dirname(os.path.abspath(__file__)),
+  "../lite/kernels/libtflm_ops_plugin.so",
+)
+
+# The LiteRT version that the plugin's headers (third_party/litert_c_headers)
+# are from.
+_TFLM_OPS_LITERT_VERSION = "2.5.0"
+
+
+def _load_tflm_ops_plugin():
+  """Loads the plugin library, after checking the LiteRT version.
+
+  The plugin adds its kernel to an object that belongs to LiteRT, so it works
+  only with the LiteRT version its headers are from, and could corrupt memory
+  with any other. The library is loaded with RTLD_GLOBAL so that the LiteRT
+  interpreter can find the TFLM_OPS_REGISTERER function by name.
+
+  Raises:
+    RuntimeError: the installed LiteRT is not _TFLM_OPS_LITERT_VERSION.
+  """
+  litert_version = importlib.metadata.version("ai-edge-litert")
+  if litert_version != _TFLM_OPS_LITERT_VERSION:
+    raise RuntimeError(
+      f"{os.path.basename(_TFLM_OPS_PLUGIN)} needs ai-edge-litert "
+      f"{_TFLM_OPS_LITERT_VERSION}, but {litert_version} is installed"
+    )
+  ctypes.CDLL(_TFLM_OPS_PLUGIN, mode=ctypes.RTLD_GLOBAL)
+
+
+_load_tflm_ops_plugin()
 
 
 @keras.saving.register_keras_serializable(package="tflm_custom_gru")

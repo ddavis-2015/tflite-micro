@@ -85,5 +85,5 @@ of the two directories.
   and it changes an object made by the runtime. These headers must therefore be
   from the same LiteRT version as the runtime that loads the custom ops. With
   another version, registering a custom op can corrupt memory, so check the
-  runtime's version first, as `python/tflite_micro/tflm/ops/gru-notebook.py`
-  does, and update that check when updating these headers.
+  runtime's version first, as `python/tflite_micro/tflm/ops/gru.py` does, and
+  update that check when updating these headers.
