@@ -13,14 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// TFLite kernel for the "tflm.gru" custom operation: the fused CustomGRU
+// LiteRT kernel for the "tflm.gru" custom operation: the fused CustomGRU
 // layer of python/tflite_micro/tflm/ops/gru-notebook.py. The computation is
 // done by tensorflow/lite/micro/kernels/gru_helper.
 //
-// The kernel uses the classic TfLiteRegistration interface: it reads the
-// TfLiteContext, TfLiteNode and TfLiteTensor structs of common.h directly and
-// reaches the runtime only through the TfLiteContext function pointers, plus
-// TfLiteIntArrayCreate() for the output shapes.
+// The kernel uses the LiteRT opaque kernel interface: a TfLiteOperator whose
+// callbacks see only TfLiteOpaqueContext, TfLiteOpaqueNode and
+// TfLiteOpaqueTensor, reached through the TfLiteOpaque* functions of
+// tflite/c/c_api_opaque.h. It builds against the LiteRT C headers in
+// third_party/litert_c_headers only; the functions themselves come from
+// LiteRT's libLiteRt.so, which importing ai_edge_litert loads.
 //
 // Inputs, in the order of CustomGRU._gru_sequence_without_dropout():
 //   0 input:            (batch_size, time_steps, input_size)
@@ -44,29 +46,19 @@ limitations under the License.
 
 #include <vector>
 
-#include "tensorflow/lite/builtin_ops.h"
-#include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/micro/kernels/gru_helper.h"
+#include "tflite/builtin_ops.h"
+#include "tflite/c/c_api_opaque.h"
+#include "tflite/c/common.h"
+#include "tflite/mutable_op_resolver.h"
 
 namespace tflite {
-
-// The one member of the TFLite C++ class tflite::MutableOpResolver that
-// RegisterTflmGru() (below) calls. The class is declared here, rather than
-// taken from tensorflow/lite/mutable_op_resolver.h, so the kernel builds
-// against the TFLite C API headers only; AddCustom() itself is the TFLite
-// runtime's own, resolved when the plugin is loaded into a process that
-// already has TFLite loaded (TensorFlow's libtensorflow_cc.so.2 exports it).
-class MutableOpResolver {
- public:
-  void AddCustom(const char* name, const TfLiteRegistration* registration,
-                 int version);
-};
-
 namespace tflm_ops {
 namespace lite {
 namespace {
 
 constexpr char kGruOpName[] = "tflm.gru";
+constexpr int kGruOpVersion = 1;
 
 constexpr int kInputTensor = 0;
 constexpr int kInitialStateTensor = 1;
@@ -86,100 +78,90 @@ struct OpData {
   std::vector<float> scratch;
 };
 
-// Returns the tensor at tensor_index in the context's tensor list, or nullptr
-// for an omitted optional tensor.
-TfLiteTensor* GetTensor(TfLiteContext* context, int tensor_index) {
-  if (tensor_index == kTfLiteOptionalTensor) {
-    return nullptr;
-  }
-  if (context->tensors != nullptr) {
-    return &context->tensors[tensor_index];
-  }
-  return context->GetTensor(context, tensor_index);
-}
-
-TfLiteTensor* GetInput(TfLiteContext* context, const TfLiteNode* node,
-                       int index) {
-  return GetTensor(context, node->inputs->data[index]);
-}
-
-TfLiteTensor* GetOutput(TfLiteContext* context, const TfLiteNode* node,
-                        int index) {
-  return GetTensor(context, node->outputs->data[index]);
-}
-
 // Resizes tensor to the given dimensions. The context takes ownership of the
 // TfLiteIntArray.
-TfLiteStatus ResizeTensor(TfLiteContext* context, TfLiteTensor* tensor,
-                          int num_dims, const int* dims) {
+TfLiteStatus ResizeTensor(TfLiteOpaqueContext* context,
+                          TfLiteOpaqueTensor* tensor, int num_dims,
+                          const int* dims) {
   TfLiteIntArray* shape = TfLiteIntArrayCreate(num_dims);
   for (int i = 0; i < num_dims; ++i) {
     shape->data[i] = dims[i];
   }
-  return context->ResizeTensor(context, tensor, shape);
+  return TfLiteOpaqueContextResizeTensor(context, tensor, shape);
 }
 
-void* Init(TfLiteContext* /*context*/, const char* /*buffer*/,
+void* Init(TfLiteOpaqueContext* /*context*/, const char* /*buffer*/,
            size_t /*length*/) {
   return new OpData;
 }
 
-void Free(TfLiteContext* /*context*/, void* buffer) {
+void Free(TfLiteOpaqueContext* /*context*/, void* buffer) {
   delete static_cast<OpData*>(buffer);
 }
 
-TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
-  TF_LITE_ENSURE_EQ(context, node->inputs->size, kNumInputs);
-  TF_LITE_ENSURE_EQ(context, node->outputs->size, kNumOutputs);
+TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueNodeNumberOfInputs(node),
+                           kNumInputs);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueNodeNumberOfOutputs(node),
+                           kNumOutputs);
 
-  const TfLiteTensor* inputs[kNumInputs];
+  const TfLiteOpaqueTensor* inputs[kNumInputs];
   for (int i = 0; i < kNumInputs; ++i) {
-    inputs[i] = GetInput(context, node, i);
-    TF_LITE_ENSURE(context, inputs[i] != nullptr);
-    TF_LITE_ENSURE_EQ(context, inputs[i]->type, kTfLiteFloat32);
+    inputs[i] = TfLiteOpaqueNodeGetInput(context, node, i);
+    TF_LITE_OPAQUE_ENSURE(context, inputs[i] != nullptr);
+    TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorType(inputs[i]),
+                             kTfLiteFloat32);
   }
-  TfLiteTensor* outputs[kNumOutputs];
+  TfLiteOpaqueTensor* outputs[kNumOutputs];
   for (int i = 0; i < kNumOutputs; ++i) {
-    outputs[i] = GetOutput(context, node, i);
-    TF_LITE_ENSURE(context, outputs[i] != nullptr);
-    TF_LITE_ENSURE_EQ(context, outputs[i]->type, kTfLiteFloat32);
+    outputs[i] = TfLiteOpaqueNodeGetOutput(context, node, i);
+    TF_LITE_OPAQUE_ENSURE(context, outputs[i] != nullptr);
+    TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorType(outputs[i]),
+                             kTfLiteFloat32);
   }
 
-  auto* data = static_cast<OpData*>(node->user_data);
-  TF_LITE_ENSURE(context, data != nullptr);
+  auto* data = static_cast<OpData*>(TfLiteOpaqueNodeGetUserData(node));
+  TF_LITE_OPAQUE_ENSURE(context, data != nullptr);
 
   // Layer sizes, from the input and the recurrent kernel.
-  const TfLiteIntArray* input_dims = inputs[kInputTensor]->dims;
-  const TfLiteIntArray* recurrent_kernel_dims =
-      inputs[kRecurrentKernelTensor]->dims;
-  TF_LITE_ENSURE_EQ(context, input_dims->size, 3);
-  TF_LITE_ENSURE_EQ(context, recurrent_kernel_dims->size, 2);
-  const int batch_size = input_dims->data[0];
-  const int time_steps = input_dims->data[1];
-  const int input_size = input_dims->data[2];
-  const int units = recurrent_kernel_dims->data[0];
-  TF_LITE_ENSURE(context, batch_size > 0);
-  TF_LITE_ENSURE(context, input_size > 0);
-  TF_LITE_ENSURE(context, units > 0);
+  const TfLiteOpaqueTensor* input = inputs[kInputTensor];
+  const TfLiteOpaqueTensor* recurrent_kernel = inputs[kRecurrentKernelTensor];
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorNumDims(input), 3);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorNumDims(recurrent_kernel),
+                           2);
+  const int batch_size = TfLiteOpaqueTensorDim(input, 0);
+  const int time_steps = TfLiteOpaqueTensorDim(input, 1);
+  const int input_size = TfLiteOpaqueTensorDim(input, 2);
+  const int units = TfLiteOpaqueTensorDim(recurrent_kernel, 0);
+  TF_LITE_OPAQUE_ENSURE(context, batch_size > 0);
+  TF_LITE_OPAQUE_ENSURE(context, input_size > 0);
+  TF_LITE_OPAQUE_ENSURE(context, units > 0);
 
   // Every other input must match those sizes.
-  TF_LITE_ENSURE_EQ(context, recurrent_kernel_dims->data[1], 3 * units);
-  const TfLiteIntArray* initial_state_dims = inputs[kInitialStateTensor]->dims;
-  TF_LITE_ENSURE_EQ(context, initial_state_dims->size, 2);
-  TF_LITE_ENSURE_EQ(context, initial_state_dims->data[0], batch_size);
-  TF_LITE_ENSURE_EQ(context, initial_state_dims->data[1], units);
-  const TfLiteIntArray* kernel_dims = inputs[kKernelTensor]->dims;
-  TF_LITE_ENSURE_EQ(context, kernel_dims->size, 2);
-  TF_LITE_ENSURE_EQ(context, kernel_dims->data[0], input_size);
-  TF_LITE_ENSURE_EQ(context, kernel_dims->data[1], 3 * units);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(recurrent_kernel, 1),
+                           3 * units);
+  const TfLiteOpaqueTensor* initial_state = inputs[kInitialStateTensor];
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorNumDims(initial_state),
+                           2);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(initial_state, 0),
+                           batch_size);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(initial_state, 1),
+                           units);
+  const TfLiteOpaqueTensor* kernel = inputs[kKernelTensor];
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorNumDims(kernel), 2);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(kernel, 0),
+                           input_size);
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(kernel, 1),
+                           3 * units);
   for (int i : {kInputBiasTensor, kRecurrentBiasTensor}) {
-    TF_LITE_ENSURE_EQ(context, inputs[i]->dims->size, 1);
-    TF_LITE_ENSURE_EQ(context, inputs[i]->dims->data[0], 3 * units);
+    TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorNumDims(inputs[i]), 1);
+    TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorDim(inputs[i], 0),
+                             3 * units);
   }
 
   // The layer returns the whole sequence when output 0 has a time dimension.
-  const int output_num_dims = outputs[kOutputTensor]->dims->size;
-  TF_LITE_ENSURE(context, output_num_dims == 2 || output_num_dims == 3);
+  const int output_num_dims = TfLiteOpaqueTensorNumDims(outputs[kOutputTensor]);
+  TF_LITE_OPAQUE_ENSURE(context, output_num_dims == 2 || output_num_dims == 3);
   const bool return_sequences = output_num_dims == 3;
 
   micro::GruParams& params = data->params;
@@ -211,38 +193,54 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
-TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
-  auto* data = static_cast<OpData*>(node->user_data);
+// Returns the float32 data of the node's input at index.
+const float* GetInputData(TfLiteOpaqueContext* context,
+                          const TfLiteOpaqueNode* node, int index) {
+  return static_cast<const float*>(
+      TfLiteOpaqueTensorData(TfLiteOpaqueNodeGetInput(context, node, index)));
+}
 
-  const TfLiteTensor* input = GetInput(context, node, kInputTensor);
-  const TfLiteTensor* initial_state =
-      GetInput(context, node, kInitialStateTensor);
-  const TfLiteTensor* kernel = GetInput(context, node, kKernelTensor);
-  const TfLiteTensor* recurrent_kernel =
-      GetInput(context, node, kRecurrentKernelTensor);
-  const TfLiteTensor* input_bias = GetInput(context, node, kInputBiasTensor);
-  const TfLiteTensor* recurrent_bias =
-      GetInput(context, node, kRecurrentBiasTensor);
-  TfLiteTensor* output = GetOutput(context, node, kOutputTensor);
-  TfLiteTensor* final_state = GetOutput(context, node, kFinalStateTensor);
+// Returns the float32 data of the node's output at index.
+float* GetOutputData(TfLiteOpaqueContext* context, const TfLiteOpaqueNode* node,
+                     int index) {
+  return static_cast<float*>(
+      TfLiteOpaqueTensorData(TfLiteOpaqueNodeGetOutput(context, node, index)));
+}
 
-  micro::GruSequence(data->params, input->data.f, initial_state->data.f,
-                     kernel->data.f, recurrent_kernel->data.f,
-                     input_bias->data.f, recurrent_bias->data.f, output->data.f,
-                     final_state->data.f, data->scratch.data());
+TfLiteStatus Eval(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
+  auto* data = static_cast<OpData*>(TfLiteOpaqueNodeGetUserData(node));
+
+  micro::GruSequence(data->params, GetInputData(context, node, kInputTensor),
+                     GetInputData(context, node, kInitialStateTensor),
+                     GetInputData(context, node, kKernelTensor),
+                     GetInputData(context, node, kRecurrentKernelTensor),
+                     GetInputData(context, node, kInputBiasTensor),
+                     GetInputData(context, node, kRecurrentBiasTensor),
+                     GetOutputData(context, node, kOutputTensor),
+                     GetOutputData(context, node, kFinalStateTensor),
+                     data->scratch.data());
   return kTfLiteOk;
 }
 
-TfLiteRegistration* Register_GRU() {
-  static TfLiteRegistration registration = [] {
+// Returns the kernel as a TfLiteRegistration whose registration_external is
+// the kernel's TfLiteOperator: the runtime then calls the TfLiteOperator's
+// opaque callbacks rather than the TfLiteRegistration's own, which are left
+// null. The TfLiteOperator is made on the first call and never deleted.
+const TfLiteRegistration* Register_GRU() {
+  static const TfLiteRegistration registration = [] {
+    TfLiteOperator* op =
+        TfLiteOperatorCreate(kTfLiteBuiltinCustom, kGruOpName, kGruOpVersion,
+                             /*user_data=*/nullptr);
+    TfLiteOperatorSetInit(op, Init);
+    TfLiteOperatorSetFree(op, Free);
+    TfLiteOperatorSetPrepare(op, Prepare);
+    TfLiteOperatorSetInvoke(op, Eval);
+
     TfLiteRegistration r{};
-    r.init = Init;
-    r.free = Free;
-    r.prepare = Prepare;
-    r.invoke = Eval;
     r.builtin_code = kTfLiteBuiltinCustom;
     r.custom_name = kGruOpName;
-    r.version = 1;
+    r.version = kGruOpVersion;
+    r.registration_external = op;
     return r;
   }();
   return &registration;
@@ -258,8 +256,11 @@ TfLiteRegistration* Register_GRU() {
 // given in custom_op_registerers, after the plugin library has been loaded
 // with RTLD_GLOBAL so the interpreter can look the name up; resolver_ptr is
 // the address of the interpreter's tflite::MutableOpResolver.
-extern "C" void RegisterTflmGru(uintptr_t resolver_ptr) {
-  auto* resolver = reinterpret_cast<tflite::MutableOpResolver*>(resolver_ptr);
-  resolver->AddCustom(tflite::tflm_ops::lite::kGruOpName,
-                      tflite::tflm_ops::lite::Register_GRU(), /*version=*/1);
+extern "C" __attribute__((visibility("default"))) void RegisterTflmGru(
+    uintptr_t resolver_ptr) {
+  // LiteRT does not export AddCustom(): misc_utils.cc defines it.
+  reinterpret_cast<tflite::MutableOpResolver*>(resolver_ptr)
+      ->AddCustom(tflite::tflm_ops::lite::kGruOpName,
+                  tflite::tflm_ops::lite::Register_GRU(),
+                  tflite::tflm_ops::lite::kGruOpVersion);
 }

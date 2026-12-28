@@ -1,0 +1,14 @@
+# Python packages for gru-notebook only. They are kept apart from
+# python/python_requirements.in so that the rest of the repository does not
+# depend on TensorFlow. Python 3.11 only, the version gru-notebook runs on.
+#
+# After changing this list, update gru_notebook_requirements.txt with:
+#
+#   bazel run //python/tflite_micro/tflm/ops:gru_notebook_requirements.update
+#
+# ai-edge-litert must be the version of third_party/litert_c_headers.
+
+ai-edge-litert==2.5.0
+keras
+numpy
+tensorflow==2.20.0

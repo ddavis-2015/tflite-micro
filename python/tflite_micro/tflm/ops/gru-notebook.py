@@ -6,12 +6,13 @@
 # ==============================================================================
 
 import ctypes
+import importlib.metadata
 import os
 
 import keras
 import numpy as np
 import tensorflow as tf
-from tensorflow.lite.python.interpreter import InterpreterWithCustomOps
+from ai_edge_litert.interpreter import InterpreterWithCustomOps
 from tflite_micro.python.tflite_micro import runtime as tflm_runtime
 from tflite_micro.python.tflite_micro.tflm.ops.gru import CustomGRU
 
@@ -74,24 +75,35 @@ KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
 # the TFLite converter can replace it with a single "tflm.gru" custom
 # operation.
 # A model converted with fused layers needs a "tflm.gru" kernel to run: the
-# TFLite runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library,
+# LiteRT runs (Sections 15 and 17) get it from the TFLM_OPS_PLUGIN library,
 # and the TFLM runs (Sections 19 and 21) from TFLM's own GRU kernel
 # (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python interpreter
 # registers.
 FUSED = True
 
-# Plugin library with the TFLite kernel for the "tflm.gru" custom operation
+# Plugin library with the LiteRT kernel for the "tflm.gru" custom operation
 # (python/tflite_micro/tflm/lite/kernels, built by Bazel as a data dependency
 # of this script), and the name of the function in it that adds the kernel to
-# a TFLite interpreter's op resolver. The library is loaded with RTLD_GLOBAL,
-# so the interpreter (Section 2, run_with_tflite()) can find the function by
-# name, and after TensorFlow, whose libtensorflow_cc.so.2 provides the TFLite
-# runtime functions the plugin calls.
+# a LiteRT interpreter's op resolver. The library is loaded with RTLD_GLOBAL,
+# so the interpreter (Section 2, run_with_litert()) can find the function by
+# name, and after ai_edge_litert is imported, which loads the libLiteRt.so
+# library that provides the LiteRT runtime functions the plugin calls.
+# The plugin adds the kernel to an object that belongs to LiteRT, so it works
+# only with the LiteRT version its headers (third_party/litert_c_headers) are
+# from, and could corrupt memory with any other. That version is checked before
+# the plugin is loaded.
 TFLM_OPS_PLUGIN = os.path.join(
   os.path.dirname(os.path.abspath(__file__)),
   "../lite/kernels/libtflm_ops_plugin.so",
 )
 TFLM_OPS_REGISTERER = "RegisterTflmGru"
+TFLM_OPS_LITERT_VERSION = "2.5.0"
+litert_version = importlib.metadata.version("ai-edge-litert")
+if litert_version != TFLM_OPS_LITERT_VERSION:
+  raise RuntimeError(
+    f"{os.path.basename(TFLM_OPS_PLUGIN)} needs ai-edge-litert "
+    f"{TFLM_OPS_LITERT_VERSION}, but {litert_version} is installed"
+  )
 ctypes.CDLL(TFLM_OPS_PLUGIN, mode=ctypes.RTLD_GLOBAL)
 
 # Parameters given to every GRU layer of the example models. These are the
@@ -137,8 +149,8 @@ KERAS_BATCH_SIZE = (
 #   - save_and_convert(): saves a model to a file, loads it back, converts it
 #     both ways and saves both converted models to files (Section 10).
 #   - run_in_batches(): runs the samples of a data set in batches of a
-#     model's fixed batch size, for run_with_tflite() and run_with_tflm().
-#   - run_with_tflite(): runs a converted model with the TFLite interpreter
+#     model's fixed batch size, for run_with_litert() and run_with_tflm().
+#   - run_with_litert(): runs a converted model with the LiteRT interpreter
 #     (Sections 15 to 18).
 #   - run_with_tflm(): runs a converted model with the TFLM interpreter
 #     (Sections 19 to 22).
@@ -406,13 +418,13 @@ def run_in_batches(run_batch, batch_size, inputs):
   return np.concatenate(outputs)
 
 
-def run_with_tflite(tflite_model, inputs):
-  """Runs tflite_model on inputs with the TFLite interpreter.
+def run_with_litert(tflite_model, inputs):
+  """Runs tflite_model on inputs with the LiteRT interpreter.
 
-  The interpreter is TensorFlow's TFLite interpreter (TensorFlow is pinned to
-  2.20 in python/python_requirements.in), created as InterpreterWithCustomOps
-  with the TFLM_OPS_REGISTERER function of the TFLM_OPS_PLUGIN library, so it
-  can also run models with "tflm.gru" custom operations.
+  The interpreter is LiteRT's (ai_edge_litert, pinned to 2.5.0 in
+  gru_notebook_requirements.in), created as InterpreterWithCustomOps with the
+  TFLM_OPS_REGISTERER function of the TFLM_OPS_PLUGIN library, so it can also
+  run models with "tflm.gru" custom operations.
 
   Args:
     tflite_model: a TFLite flatbuffer, as bytes.
@@ -514,7 +526,7 @@ def print_interpreter_comparison(
 
   Args:
     interpreter_name: name of the interpreter that ran the converted model,
-      "TFLite" or "TFLM".
+      "LiteRT" or "TFLM".
     tflite_model_name: name of the converted model that the interpreter ran,
       e.g. "custom_gru_tflite".
     input_data_name: name of the input data it ran on, e.g. "x_test".
@@ -673,7 +685,7 @@ keras_gru_history = train_model(
 #     its maximum and mean absolute value over all test outputs.
 #
 # Any stateful GRU state is reset to zeros before each model's predictions,
-# so both models (and the TFLite and TFLM runs of Sections 15 to 22, which
+# so both models (and the LiteRT and TFLM runs of Sections 15 to 22, which
 # start from zero state) process the test samples in order from the same
 # state.
 # ==============================================================================
@@ -712,12 +724,12 @@ for label, values in (
 #   - convert_to_tflite() traces the model as a tf.function and converts it
 #     with tf.lite.TFLiteConverter.from_concrete_functions(). Its results,
 #     custom_gru_tflite and keras_gru_tflite, are analyzed in Sections 11 and
-#     12, run with TFLite in Sections 15 and 16 and run with TFLM in Sections
+#     12, run with LiteRT in Sections 15 and 16 and run with TFLM in Sections
 #     19 and 20.
 #   - convert_keras_model_to_tflite() converts the model with the converter's
 #     Keras entry point, tf.lite.TFLiteConverter.from_keras_model(). Its
 #     results, custom_gru_keras_tflite and keras_gru_keras_tflite, are
-#     analyzed in Sections 13 and 14, run with TFLite in Sections 17 and 18
+#     analyzed in Sections 13 and 14, run with LiteRT in Sections 17 and 18
 #     and run with TFLM in Sections 21 and 22.
 # Each converted model is also saved to its own fixed file in /tmp
 # (CUSTOM_GRU_TFLITE_FILE, CUSTOM_GRU_KERAS_TFLITE_FILE, KERAS_GRU_TFLITE_FILE,
@@ -797,99 +809,99 @@ tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_KERAS_TFLITE_FILE)
 
 
 # ==============================================================================
-# Section 15: Run the CustomGRU model with the TFLite interpreter
+# Section 15: Run the CustomGRU model with the LiteRT interpreter
 #
 # Runs the CustomGRU model converted with from_concrete_functions(),
 # custom_gru_tflite (Section 10), on the test data x_test (Section 6) with
-# run_with_tflite() (Section 2), and reports with print_interpreter_comparison()
-# (Section 2) the maximum and mean absolute difference between the TFLite
+# run_with_litert() (Section 2), and reports with print_interpreter_comparison()
+# (Section 2) the maximum and mean absolute difference between the LiteRT
 # outputs and the CustomGRU model's own Keras predictions for x_test,
 # custom_gru_predictions (Section 9). The column headings printed first, with
 # print_interpreter_comparison_header() (Section 2), head the table of the
-# TFLite runs that Sections 16 to 18 add rows to.
+# LiteRT runs that Sections 16 to 18 add rows to.
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with the kernel from
 # the TFLM_OPS_PLUGIN library (Section 1).
 # ==============================================================================
 
-custom_gru_tflite_outputs = run_with_tflite(custom_gru_tflite, x_test)
+custom_gru_litert_outputs = run_with_litert(custom_gru_tflite, x_test)
 print_interpreter_comparison_header()
 print_interpreter_comparison(
-  interpreter_name="TFLite",
+  interpreter_name="LiteRT",
   tflite_model_name="custom_gru_tflite",
   input_data_name="x_test",
-  interpreter_outputs=custom_gru_tflite_outputs,
+  interpreter_outputs=custom_gru_litert_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
 
 
 # ==============================================================================
-# Section 16: Run the keras.layers.GRU model with the TFLite interpreter
+# Section 16: Run the keras.layers.GRU model with the LiteRT interpreter
 #
 # Runs the keras.layers.GRU model converted with from_concrete_functions(),
-# keras_gru_tflite (Section 10), on the test data x_test with the TFLite
+# keras_gru_tflite (Section 10), on the test data x_test with the LiteRT
 # interpreter, using the helpers from Section 2, and reports the maximum and
-# mean absolute difference between the TFLite outputs and the
+# mean absolute difference between the LiteRT outputs and the
 # keras.layers.GRU model's own Keras predictions for x_test,
 # keras_gru_predictions (Section 9).
 # ==============================================================================
 
-keras_gru_tflite_outputs = run_with_tflite(keras_gru_tflite, x_test)
+keras_gru_litert_outputs = run_with_litert(keras_gru_tflite, x_test)
 print_interpreter_comparison(
-  interpreter_name="TFLite",
+  interpreter_name="LiteRT",
   tflite_model_name="keras_gru_tflite",
   input_data_name="x_test",
-  interpreter_outputs=keras_gru_tflite_outputs,
+  interpreter_outputs=keras_gru_litert_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
 
 
 # ==============================================================================
-# Section 17: Run the from_keras_model() CustomGRU model with TFLite
+# Section 17: Run the from_keras_model() CustomGRU model with LiteRT
 #
 # Runs the CustomGRU model converted with tf.lite.TFLiteConverter.
 # from_keras_model(), custom_gru_keras_tflite (Section 10), on the test data
-# x_test with the TFLite interpreter, using the helpers from Section 2, and
-# reports the maximum and mean absolute difference between the TFLite outputs
+# x_test with the LiteRT interpreter, using the helpers from Section 2, and
+# reports the maximum and mean absolute difference between the LiteRT outputs
 # and the CustomGRU model's own Keras predictions for x_test,
 # custom_gru_predictions (Section 9).
 #
 # Fused layers run with the TFLM_OPS_PLUGIN kernel, as in Section 15.
 # ==============================================================================
 
-custom_gru_keras_tflite_outputs = run_with_tflite(
+custom_gru_keras_litert_outputs = run_with_litert(
   custom_gru_keras_tflite, x_test
 )
 print_interpreter_comparison(
-  interpreter_name="TFLite",
+  interpreter_name="LiteRT",
   tflite_model_name="custom_gru_keras_tflite",
   input_data_name="x_test",
-  interpreter_outputs=custom_gru_keras_tflite_outputs,
+  interpreter_outputs=custom_gru_keras_litert_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
 
 
 # ==============================================================================
-# Section 18: Run the from_keras_model() keras.layers.GRU model with TFLite
+# Section 18: Run the from_keras_model() keras.layers.GRU model with LiteRT
 #
 # Runs the keras.layers.GRU model converted with tf.lite.TFLiteConverter.
 # from_keras_model(), keras_gru_keras_tflite (Section 10), on the test data
-# x_test with the TFLite interpreter, using the helpers from Section 2, and
-# reports the maximum and mean absolute difference between the TFLite outputs
+# x_test with the LiteRT interpreter, using the helpers from Section 2, and
+# reports the maximum and mean absolute difference between the LiteRT outputs
 # and the keras.layers.GRU model's own Keras predictions for x_test,
 # keras_gru_predictions (Section 9).
 # ==============================================================================
 
-keras_gru_keras_tflite_outputs = run_with_tflite(keras_gru_keras_tflite, x_test)
+keras_gru_keras_litert_outputs = run_with_litert(keras_gru_keras_tflite, x_test)
 print_interpreter_comparison(
-  interpreter_name="TFLite",
+  interpreter_name="LiteRT",
   tflite_model_name="keras_gru_keras_tflite",
   input_data_name="x_test",
-  interpreter_outputs=keras_gru_keras_tflite_outputs,
+  interpreter_outputs=keras_gru_keras_litert_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
