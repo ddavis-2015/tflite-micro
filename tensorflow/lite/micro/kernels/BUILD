@@ -49,9 +49,10 @@ tflm_cc_library(
     ],
 )
 
-# Float32 GRU computation of the "tflm.gru" operation. A separate library so
-# that the LiteRT kernel plugin (//python/tflite_micro/tflm/lite/kernels) can
-# use it without linking all of the TFLM kernels.
+# Float32 and int8 GRU computation of the "tflm.gru" operation. A separate
+# library so that the LiteRT kernel plugin
+# (//python/tflite_micro/tflm/lite/kernels) can use it without linking all of
+# the TFLM kernels.
 tflm_cc_library(
     name = "gru_helper",
     srcs = ["gru_helper.cc"],
@@ -59,7 +60,9 @@ tflm_cc_library(
     visibility = [":tflite_micro"],
     deps = [
         "//tensorflow/lite/micro:builtin_op_data",
+        "//tensorflow/lite/micro/kernels/internal:common",
         "//tensorflow/lite/micro/kernels/internal:compatibility",
+        "//tensorflow/lite/micro/kernels/internal:quantization_util",
         "//tensorflow/lite/micro/kernels/internal:reference_base",
         "//tensorflow/lite/micro/kernels/internal:types",
     ],
@@ -1075,6 +1078,8 @@ tflm_cc_test(
     deps = [
         ":gru_helper",
         "//tensorflow/lite/micro:builtin_op_data",
+        "//tensorflow/lite/micro:micro_utils",
+        "//tensorflow/lite/micro:test_helpers",
         "//tensorflow/lite/micro/testing:micro_test",
     ],
 )

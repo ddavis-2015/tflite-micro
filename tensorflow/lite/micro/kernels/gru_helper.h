@@ -13,9 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-// Float32 evaluation of a Keras-style GRU layer, as computed by the CustomGRU
-// layer of python/tflite_micro/tflm/ops/gru-notebook.py (the "tflm.gru"
-// fusable operation).
+// Float32 and int8 evaluation of a Keras-style GRU layer, as computed by the
+// CustomGRU layer of python/tflite_micro/tflm/ops/gru-notebook.py (the
+// "tflm.gru" fusable operation).
 //
 // Tensors are row-major, with gate order [z, r, h] (U is units):
 //   input:            (batch_size, time_steps, input_size)
@@ -26,11 +26,35 @@ limitations under the License.
 //   recurrent_bias:   (3 * U), used only when reset_after is true
 //   output:           (batch_size, time_steps, U) when return_sequences is
 //                     true, else (batch_size, U)
+//
+// The int8 functions are the overloads that take a GruInt8Params. Their number
+// formats follow those of the int8 LSTM kernel:
+//   input:             int8, scale and zero point
+//   hidden states and  int8, one scale and zero point for all of them: the
+//     output:            state of each time step is an input of the next
+//   kernel and         int8, one scale each, zero point 0
+//     recurrent_kernel:
+//   input_bias:        int32, scale input scale * kernel scale, zero point 0
+//   recurrent_bias:    int32, scale state scale * recurrent kernel scale, zero
+//                        point 0
+// Between those, the values are int16, saturated to the range of their format:
+//   inputs of the update and reset gates' activation: Q3.12
+//   input of the candidate hidden state's activation: Q3.12 for tanh and
+//     sigmoid, which are flat outside its range of [-8, 8). For relu and
+//     linear, a format with a range of at least 8 times that of the hidden
+//     state.
+//   input and recurrent parts that are added to give each of those inputs: the
+//     same formats with one less fractional bit, so twice the range. The parts
+//     can be large with opposite signs, so only their sum should saturate.
+//   results of the activations: Q0.15 for tanh and sigmoid. The results of relu
+//     and linear keep the format of their input.
+// The new hidden state is rounded to int8 once per time step.
 
 #ifndef TENSORFLOW_LITE_MICRO_KERNELS_GRU_HELPER_H_
 #define TENSORFLOW_LITE_MICRO_KERNELS_GRU_HELPER_H_
 
 #include <cstddef>
+#include <cstdint>
 
 #include "tensorflow/lite/micro/builtin_op_data.h"
 
@@ -57,6 +81,50 @@ struct GruParams {
   bool return_sequences;
 };
 
+// Quantization of the tensors of an int8 GRU layer (see the top of this file).
+struct GruQuantization {
+  float input_scale;
+  int32_t input_zero_point;
+  // For the hidden states and the output.
+  float state_scale;
+  int32_t state_zero_point;
+  // One scale per tensor, for all three gates. The zero points of the weights
+  // are not here because they must be 0, which the caller has to check.
+  float kernel_scale;
+  float recurrent_kernel_scale;
+};
+
+// Fixed-point parameters of the int8 functions, set by PrepareGruInt8().
+struct GruInt8Params {
+  // A real multiplier, as MultiplyByQuantizedMultiplier() takes it.
+  struct Multiplier {
+    int32_t multiplier;
+    int shift;
+  };
+  int32_t input_zero_point;
+  int32_t state_zero_point;
+  // From the accumulators of input @ kernel to the input parts of the
+  // activations' inputs.
+  Multiplier gate_input;
+  Multiplier candidate_input;
+  // From the accumulators of hidden state @ recurrent kernel to the recurrent
+  // parts of the activations' inputs. For the candidate when reset_after is
+  // false, the hidden state is the reset-gated one, which is int16.
+  Multiplier gate_recurrent;
+  Multiplier candidate_recurrent;
+  // From the candidate hidden state to units of the hidden state scale, with 7
+  // more fractional bits.
+  Multiplier candidate_to_state;
+};
+
+// Sets int8_params from the quantization of the layer's tensors. params must
+// have its activations and reset_after set. Returns false if a scale is not
+// positive, a zero point is not an int8 value, or the scales are too far apart
+// for the fixed-point arithmetic.
+bool PrepareGruInt8(const GruParams& params,
+                    const GruQuantization& quantization,
+                    GruInt8Params* int8_params);
+
 // Returns true if activation is the value of a TfLiteFusedActivation that the
 // GRU supports: kTfLiteActNone (linear), kTfLiteActRelu, kTfLiteActTanh or
 // kTfLiteActSigmoid. Takes an int so that a value read from a model can be
@@ -69,6 +137,10 @@ size_t GruStepScratchBufferSize(const GruParams& params);
 // Size in bytes of the scratch buffer that GruSequence() needs, including
 // the GruStep() scratch buffer.
 size_t GruSequenceScratchBufferSize(const GruParams& params);
+
+// The same sizes, in bytes, for the int8 overloads.
+size_t GruStepInt8ScratchBufferSize(const GruParams& params);
+size_t GruSequenceInt8ScratchBufferSize(const GruParams& params);
 
 // Computes one GRU time step for all batches.
 //
@@ -87,6 +159,16 @@ void GruStep(const GruParams& params, const float* input_projection,
              const float* recurrent_bias, float* hidden_state_out,
              float* scratch);
 
+// The int8 version of GruStep(). The input projection is in two int16 parts:
+// gate_projection: for the update and reset gates, (batch_size, 2 * U).
+// candidate_projection: for the candidate hidden state, (batch_size, U).
+// scratch: GruStepInt8ScratchBufferSize() bytes, int16 aligned.
+void GruStep(const GruParams& params, const GruInt8Params& int8_params,
+             const int16_t* gate_projection,
+             const int16_t* candidate_projection, const int8_t* hidden_state_in,
+             const int8_t* recurrent_weights, const int32_t* recurrent_bias,
+             int8_t* hidden_state_out, int16_t* scratch);
+
 // Runs the GRU over all time steps of input, starting from
 // initial_hidden_state. kernel and recurrent_kernel are in the Keras layout;
 // they are transposed into scratch for FullyConnected on every call.
@@ -102,6 +184,15 @@ void GruSequence(const GruParams& params, const float* input,
                  const float* recurrent_kernel, const float* input_bias,
                  const float* recurrent_bias, float* output,
                  float* final_hidden_state, float* scratch);
+
+// The int8 version of GruSequence(). The biases may be nullptr and the buffers
+// shared as in the float version.
+// scratch: GruSequenceInt8ScratchBufferSize() bytes, int16 aligned.
+void GruSequence(const GruParams& params, const GruInt8Params& int8_params,
+                 const int8_t* input, const int8_t* initial_hidden_state,
+                 const int8_t* kernel, const int8_t* recurrent_kernel,
+                 const int32_t* input_bias, const int32_t* recurrent_bias,
+                 int8_t* output, int8_t* final_hidden_state, int16_t* scratch);
 
 }  // namespace micro
 }  // namespace tflite
