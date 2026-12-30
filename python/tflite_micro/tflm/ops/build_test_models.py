@@ -85,7 +85,7 @@ _UNLIMITED_ACTIVATION_WEIGHT_FACTOR = 0.35
 # default, all zeros, would hide errors in how the kernels use them.
 _MAX_BIAS = 0.3
 
-# The tensors of a "tflm.gru" operation: its six inputs, then its two outputs.
+# The tensors of a "tflm.gru" operation: its six inputs, then its output.
 _GRU_TENSOR_NAMES = (
   "input",
   "initial state",
@@ -94,7 +94,6 @@ _GRU_TENSOR_NAMES = (
   "input bias",
   "recurrent bias",
   "output",
-  "final state",
 )
 
 
@@ -164,11 +163,11 @@ def build_unsupported_models():
   with return_sequences=True) with a single change. The kernels rely on the
   rules that these changes break, so a kernel that accepted one of the models
   would compute wrong results without any error:
-    - "scale x 1.01" and "zero point - 1": the initial state, output and final
-      state must have the same scale and zero point, because the kernels copy
-      hidden states between them. The scale of a bias must be the product of
-      the scales of the two tensors it is added to the product of. 1% is far
-      more than the rounding errors the kernels must tolerate.
+    - "scale x 1.01" and "zero point - 1": the initial state and the output
+      must have the same scale and zero point, because the kernels copy hidden
+      states between them. The scale of a bias must be the product of the
+      scales of the two tensors it is added to the product of. 1% is far more
+      than the rounding errors the kernels must tolerate.
     - "zero point 1": the kernels ignore the zero points of the weights and
       biases, so they must be 0.
     - "per-channel": the kernels use one scale for each tensor.
@@ -222,18 +221,12 @@ def build_unsupported_models():
     (
       "scale x 1.01",
       lambda tensor: multiply_scale(tensor, 1.01),
-      (
-        "initial state",
-        "input bias",
-        "recurrent bias",
-        "output",
-        "final state",
-      ),
+      ("initial state", "input bias", "recurrent bias", "output"),
     ),
     (
       "zero point - 1",
       decrease_zero_point,
-      ("initial state", "output", "final state"),
+      ("initial state", "output"),
     ),
     (
       "zero point 1",
@@ -300,13 +293,13 @@ def gru_layer_states(model, inputs):
 def quantize_gru_model(float_model, input_range, state_ranges):
   """Converts a float32 model of "tflm.gru" operations to int8.
 
-  Rewrites the eight tensors of each operation in the format that the kernels
+  Rewrites the seven tensors of each operation in the format that the kernels
   support:
     - input: int8. For the first operation, with the scale and zero point that
       cover input_range. For the others it is the output of the operation
       before, so it already has a scale and zero point.
-    - initial state, output and final state: int8, all with the same scale and
-      zero point, which cover the operation's state range.
+    - initial state and output: int8, both with the same scale and zero point,
+      which cover the operation's state range.
     - kernel and recurrent kernel: int8, zero point 0, each with the smallest
       scale at which its largest weight fits in [-127, 127].
     - input bias: int32, zero point 0, scale = input scale * kernel scale.
@@ -418,7 +411,6 @@ def _quantize_gru_operator(
     "input bias": (int32, input_scale * kernel_scale, 0),
     "recurrent bias": (int32, state_scale * recurrent_kernel_scale, 0),
     "output": (int8, state_scale, state_zero_point),
-    "final state": (int8, state_scale, state_zero_point),
   }
   for name, (dtype, scale, zero_point) in formats.items():
     tensor = tensors[name]

@@ -48,6 +48,13 @@ is not one of them: recurrent dropout applies only during training, so
 training with recurrent dropout calls the unwrapped _gru_sequence() with the
 mask instead, and the converted (inference) model never needs it.
 
+The operation has a single output: the output of the layer. The final hidden
+state, which return_state and stateful require, does not need an output of its
+own. With return_sequences, it is the last time step of the output; otherwise,
+it is the entire output. In both cases, call() extracts it from the output.
+A separate output for the final hidden state would go unused in most models,
+and the LiteRT quantizer cannot quantize a tensor that is never used.
+
 The layer's activation, recurrent_activation and reset_after are further
 attributes in that string, which the converter stores as the operation's
 custom options for the kernels to read. The kernels support the linear, relu,
@@ -357,9 +364,8 @@ class CustomGRU(keras.layers.Layer):
         fused function.
 
     Returns:
-      (output, h_last): output is the hidden state sequence, shape
-      (batch, timesteps, units), when return_sequences=True, else the last
-      hidden state; h_last is the last hidden state, shape (batch, units).
+      The hidden state sequence, shape (batch, timesteps, units), when
+      return_sequences=True, else the last hidden state, shape (batch, units).
     """
     # Project the inputs for all time steps at once, then make the result
     # time-major: (timesteps, batch, 3 * units).
@@ -385,7 +391,7 @@ class CustomGRU(keras.layers.Layer):
         h = step(t, h_tm1)
         return t + 1, h, ta.write(t, h)
 
-      _, h_last, outputs_ta = tf.while_loop(
+      _, _, outputs_ta = tf.while_loop(
         lambda t, h, ta: t < timesteps,
         body,
         (tf.constant(0), h0, outputs_ta),
@@ -394,7 +400,7 @@ class CustomGRU(keras.layers.Layer):
       output = tf.transpose(outputs_ta.stack(), [1, 0, 2])
       # The TensorArray's size is the dynamic timesteps tensor, so the
       # stacked output loses its static time dimension. Restore the static
-      # shape from inputs and h0, so the converted model stores output 0 of a
+      # shape from inputs and h0, so the converted model stores the output of a
       # fused "tflm.gru" operation as (batch, timesteps, units), not with an
       # unknown time dimension: TFLM sizes tensors from the model and cannot
       # resize them. tf.ensure_shape() is used rather than set_shape()
@@ -404,14 +410,13 @@ class CustomGRU(keras.layers.Layer):
         output, [inputs.shape[0], inputs.shape[1], h0.shape[-1]]
       )
     else:
-      _, h_last = tf.while_loop(
+      _, output = tf.while_loop(
         lambda t, h: t < timesteps,
         lambda t, h: (t + 1, step(t, h)),
         (tf.constant(0), h0),
       )
-      output = h_last
 
-    return output, h_last
+    return output
 
   def call(self, inputs, initial_state=None, training=None):
     inputs = tf.convert_to_tensor(inputs)
@@ -454,7 +459,7 @@ class CustomGRU(keras.layers.Layer):
       # Training with recurrent dropout: the mask is applied at every time
       # step, so it must reach the loop. Run the unwrapped _gru_sequence(),
       # which the fused "tflm.gru" operation never sees.
-      output, h_last = self._gru_sequence(
+      output = self._gru_sequence(
         inputs,
         h0,
         kernel,
@@ -473,7 +478,7 @@ class CustomGRU(keras.layers.Layer):
           input_bias = tf.zeros(bias_shape, dtype=dtype)
         if recurrent_bias is None:
           recurrent_bias = tf.zeros(bias_shape, dtype=dtype)
-      output, h_last = self._gru_sequence_fn(
+      output = self._gru_sequence_fn(
         inputs,
         h0,
         kernel,
@@ -481,6 +486,11 @@ class CustomGRU(keras.layers.Layer):
         input_bias,
         recurrent_bias,
       )
+
+    # The last hidden state is the last time step of the output, or all of it. A
+    # model that does not use it gets no operation for it: the TFLite converter
+    # removes the slice.
+    h_last = output[:, -1, :] if self.return_sequences else output
 
     if self.stateful:
       self.hidden_state.assign(tf.cast(h_last, self.hidden_state.dtype))

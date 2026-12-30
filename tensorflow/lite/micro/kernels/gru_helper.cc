@@ -84,10 +84,11 @@ namespace {
 //
 // A scale for each gate would avoid that, and is possible without changing the
 // arithmetic: gate_input and gate_recurrent would become separate multipliers
-// for z and r (the candidate already has its own), and each gate would need its
-// own matrix multiply or a per-channel one. It is not done because a model has
-// nowhere to put those scales except as per-channel scales of the last axis of
-// the kernels, and no such model exists to show that it is needed.
+// for z and r (the candidate already has its own). The matrix multiply that
+// GruStep() does for all three gates already takes a multiplier for each row of
+// the weights, and the others would need the same. It is not done because a
+// model has nowhere to put those scales except as per-channel scales of the
+// last axis of the kernels, and no such model exists to show that it is needed.
 
 // Formats of the inputs and the results of the int16 tanh and sigmoid. They are
 // fixed by reference_integer_ops::Tanh() and Logistic(), whose lookup tables
@@ -183,6 +184,32 @@ void MatMul(const InputType* input, int32_t input_zero_point,
                                         input, RuntimeShape(2, weights_dims),
                                         weights, RuntimeShape(1, cols), bias,
                                         RuntimeShape(2, output_dims), output);
+}
+
+// The same for int8 input, with a multiplier for each of the cols values of an
+// output row, instead of one for all of them: value c of each row is scaled by
+// multipliers[c] and shifts[c]. This lets one matrix multiply give results that
+// are in different formats.
+//
+// FullyConnectedPerChannel() exists for weights that have a scale for each
+// output channel. The weights here have a single scale, and it is the formats
+// of the results that differ, but a multiplier combines both, so it does not
+// matter to the function which of the two varies.
+void MatMul(const int8_t* input, int32_t input_zero_point,
+            const int32_t* multipliers, const int* shifts, int rows, int depth,
+            const int8_t* weights, int cols, const int32_t* bias,
+            int16_t* output) {
+  FullyConnectedParams op_params = {};
+  op_params.input_offset = -input_zero_point;
+  op_params.quantized_activation_min = std::numeric_limits<int16_t>::min();
+  op_params.quantized_activation_max = std::numeric_limits<int16_t>::max();
+  const int32_t input_dims[] = {rows, depth};
+  const int32_t weights_dims[] = {cols, depth};
+  const int32_t output_dims[] = {rows, cols};
+  reference_integer_ops::FullyConnectedPerChannel(
+      op_params, multipliers, shifts, RuntimeShape(2, input_dims), input,
+      RuntimeShape(2, weights_dims), weights, RuntimeShape(1, cols), bias,
+      RuntimeShape(2, output_dims), output);
 }
 
 // Transposes the (rows, cols) matrix input into the (cols, rows) matrix
@@ -408,6 +435,18 @@ int InputProjectionScratchSize(const GruParams& params) {
   return params.time_steps * params.batch_size * 3 * params.units;
 }
 
+int HiddenStateScratchSize(const GruParams& params) {
+  // Without return_sequences, the hidden state is kept in the output.
+  return params.return_sequences ? params.batch_size * params.units : 0;
+}
+
+// Number of values in each of the two int8-only parts, recurrent_multipliers
+// and recurrent_shifts.
+int RecurrentMultiplierScratchSize(const GruParams& params) {
+  // Without reset_after, GruStep() does not use them.
+  return params.reset_after ? 3 * params.units : 0;
+}
+
 }  // namespace
 
 bool IsSupportedGruActivation(int activation) {
@@ -434,7 +473,8 @@ size_t GruSequenceScratchBufferSize(const GruParams& params) {
   return static_cast<size_t>(KernelScratchSize(params) +
                              RecurrentKernelScratchSize(params) +
                              TimeMajorInputScratchSize(params) +
-                             InputProjectionScratchSize(params)) *
+                             InputProjectionScratchSize(params) +
+                             HiddenStateScratchSize(params)) *
              sizeof(float) +
          GruStepScratchBufferSize(params);
 }
@@ -449,16 +489,20 @@ size_t GruStepInt8ScratchBufferSize(const GruParams& params) {
 }
 
 size_t GruSequenceInt8ScratchBufferSize(const GruParams& params) {
-  // The same parts as for GruSequenceScratchBufferSize(). The results of the
-  // matrix multiplies are int16, and the transposed copies of the weights and
-  // the input keep the int8 type of the tensors. GruSequence() describes the
+  // The same parts as for GruSequenceScratchBufferSize(), and the multipliers
+  // of the recurrent matrix multiply. The results of the matrix multiplies are
+  // int16. The transposed copies of the weights and the input, and the hidden
+  // state, keep the int8 type of the tensors. GruSequence() describes the
   // layout.
-  return static_cast<size_t>(InputProjectionScratchSize(params)) *
+  return static_cast<size_t>(RecurrentMultiplierScratchSize(params)) *
+             (sizeof(int32_t) + sizeof(int)) +
+         static_cast<size_t>(InputProjectionScratchSize(params)) *
              sizeof(int16_t) +
          GruStepInt8ScratchBufferSize(params) +
          static_cast<size_t>(KernelScratchSize(params) +
                              RecurrentKernelScratchSize(params) +
-                             TimeMajorInputScratchSize(params)) *
+                             TimeMajorInputScratchSize(params) +
+                             HiddenStateScratchSize(params)) *
              sizeof(int8_t);
 }
 
@@ -685,74 +729,105 @@ void GruStep(const GruParams& params, const float* input_projection,
 // The int8 version of the time step above: the same equations, with the number
 // formats given at the top of gru_helper.h.
 //
-// Both reset_after modes use the layout that the float version has for
-// reset_after = false, with the gates and the candidate in separate blocks of
-// scratch:
-//   zr: (batch_size, 2U), each row [z, r]
-//   hh: (batch_size, U)
-// and compute them with separate matrix multiplies. The float version can use a
-// single multiply for all three when reset_after is true, but FullyConnected
-// has one multiplier for its whole output, and here the candidate can have a
-// different format from the gates. The number of multiplications is the same.
+// As there, one matrix multiply covers all three gates when reset_after is
+// true, and it takes two when it is false. The candidate can have a different
+// format from the gates, so the single multiply has a multiplier for each row
+// of the weights: recurrent_multipliers and recurrent_shifts, which
+// GruSequence() sets once for all of the time steps.
 void GruStep(const GruParams& params, const GruInt8Params& int8_params,
              const int16_t* gate_projection,
              const int16_t* candidate_projection, const int8_t* hidden_state_in,
              const int8_t* recurrent_weights, const int32_t* recurrent_bias,
+             const int32_t* recurrent_multipliers, const int* recurrent_shifts,
              int8_t* hidden_state_out, int16_t* scratch) {
   const int batch_size = params.batch_size;
   const int units = params.units;
+  const int gate_size = 3 * units;
   const int state_size = batch_size * units;
   const int32_t state_zero_point = int8_params.state_zero_point;
-  const int8_t* candidate_weights = recurrent_weights + 2 * units * units;
-  int16_t* zr = scratch;
-  int16_t* hh = scratch + 2 * state_size;
-
-  // Without reset_after, there is no recurrent bias. It has the order [z, r,
-  // h], as the rows of the weights do, so the candidate's is the last U values.
-  const int32_t* gate_bias = params.reset_after ? recurrent_bias : nullptr;
-  const int32_t* candidate_bias =
-      gate_bias != nullptr ? gate_bias + 2 * units : nullptr;
-
-  // Update and reset gates: z, r = recurrent_activation(x_zr + h_tm1 @ [RK_z,
-  // RK_r] + b_zr). The first 2U rows of the weights are those of z and r. The
-  // matrix multiply gives the recurrent part, and the input part is already in
-  // the same format, so they only have to be added. zr has no other values, so
-  // one call of the activation covers every batch.
-  MatMul(hidden_state_in, state_zero_point, int8_params.gate_recurrent,
-         batch_size, units, recurrent_weights, 2 * units, gate_bias, zr);
-  for (int i = 0; i < 2 * state_size; ++i) {
-    zr[i] = AddParts(gate_projection[i], zr[i]);
-  }
-  ApplyActivation(params.recurrent_activation, 2 * state_size, zr);
   const int gate_bits =
       ActivationOutputBits(params.recurrent_activation, kActivationInputBits);
 
-  // Candidate hidden state. First its recurrent part, with the reset gate
-  // applied, which is where the two modes differ.
+  // As in the float version, the two branches below leave the update gate and
+  // the candidate hidden state in different layouts: z and hh point at those of
+  // batch 0, and z_stride and hh_stride are the distances to the next batch's.
+  const int16_t* z;
+  const int16_t* hh;
+  int z_stride;
+  int hh_stride;
+
   if (params.reset_after) {
-    // r * (h_tm1 @ RK_h + b_h): multiply the int16 result of the matrix
-    // multiply by the gate, and shift out the gate's fractional bits to get
-    // back the format it had. The product of two int16 values fits in an int32.
-    MatMul(hidden_state_in, state_zero_point, int8_params.candidate_recurrent,
-           batch_size, units, candidate_weights, units, candidate_bias, hh);
+    // The recurrent parts of all three gates, (batch_size, 3U): for each batch,
+    // [rec_z, rec_r, rec_h], each including its part of the recurrent bias. The
+    // values of each row are then replaced by [z, r, hh].
+    MatMul(hidden_state_in, state_zero_point, recurrent_multipliers,
+           recurrent_shifts, batch_size, units, recurrent_weights, gate_size,
+           recurrent_bias, scratch);
+
     for (int b = 0; b < batch_size; ++b) {
-      const int16_t* r = zr + b * 2 * units + units;
-      for (int i = 0; i < units; ++i) {
-        // A tanh or sigmoid gate can only make hh smaller. A relu or linear
-        // one, in Q3.12, can make it up to 8 times larger, so it can overflow
-        // an int16.
-        hh[b * units + i] = SaturateToInt16(
-            RoundingRightShift<int32_t>(r[i] * hh[b * units + i], gate_bits));
+      int16_t* gates = scratch + b * gate_size;
+
+      // Update and reset gates: z = recurrent_activation(x_z + rec_z) and
+      // r = recurrent_activation(x_r + rec_r). The input part is already in the
+      // same format as the recurrent part, so they only have to be added.
+      const int16_t* x_zr = gate_projection + b * 2 * units;
+      for (int i = 0; i < 2 * units; ++i) {
+        gates[i] = AddParts(x_zr[i], gates[i]);
       }
+      ApplyActivation(params.recurrent_activation, 2 * units, gates);
+
+      // Candidate hidden state: hh = activation(x_h + r * rec_h). Multiply the
+      // int16 result of the matrix multiply by the gate, and shift out the
+      // gate's fractional bits to get back the format it had. The product of
+      // two int16 values fits in an int32.
+      //
+      // A tanh or sigmoid gate can only make rec_h smaller. A relu or linear
+      // one, in Q3.12, can make it up to 8 times larger, so it can overflow an
+      // int16.
+      const int16_t* x_h = candidate_projection + b * units;
+      const int16_t* r = gates + units;
+      int16_t* h = gates + 2 * units;
+      for (int i = 0; i < units; ++i) {
+        const int16_t reset_part = SaturateToInt16(
+            RoundingRightShift<int32_t>(r[i] * h[i], gate_bits));
+        h[i] = AddParts(x_h[i], reset_part);
+      }
+      ApplyActivation(params.activation, units, h);
     }
+
+    z = scratch;
+    hh = scratch + 2 * units;
+    z_stride = gate_size;
+    hh_stride = gate_size;
   } else {
-    // (r * h_tm1) @ RK_h: multiply the hidden state by the gate first. The
-    // result is kept as int16 rather than rounded back to int8, because the
-    // rounding error of every unit would be multiplied by its weight and added
-    // up by the matrix multiply. Subtracting the zero point of the state here
-    // gives it zero point 0. There is no bias, but the type of the accumulator
-    // has to be given: see MatMul().
+    // The matrix multiply for the candidate needs the reset gate, so there are
+    // two, each with a single multiplier. scratch has three blocks:
+    //   zr:                 (batch_size, 2U), each row [z, r]
+    //   h:                  (batch_size, U), each row hh
+    //   reset_hidden_state: (batch_size, U)
+    // There is no recurrent bias in this mode.
+    int16_t* zr = scratch;
+    int16_t* h = scratch + 2 * state_size;
     int16_t* reset_hidden_state = scratch + 3 * state_size;
+
+    // Update and reset gates: z, r = recurrent_activation(x_zr + h_tm1 @ [RK_z,
+    // RK_r]). The first 2U rows of the weights are those of z and r. zr has no
+    // other values, so one call of the activation covers every batch.
+    MatMul<int8_t, int32_t>(hidden_state_in, state_zero_point,
+                            int8_params.gate_recurrent, batch_size, units,
+                            recurrent_weights, 2 * units, nullptr, zr);
+    for (int i = 0; i < 2 * state_size; ++i) {
+      zr[i] = AddParts(gate_projection[i], zr[i]);
+    }
+    ApplyActivation(params.recurrent_activation, 2 * state_size, zr);
+
+    // Candidate hidden state: hh = activation(x_h + (r * h_tm1) @ RK_h).
+    // Multiply the hidden state by the gate first. The result is kept as int16
+    // rather than rounded back to int8, because the rounding error of every
+    // unit would be multiplied by its weight and added up by the matrix
+    // multiply. Subtracting the zero point of the state here gives it zero
+    // point 0. There is no bias, but the type of the accumulator has to be
+    // given: see MatMul().
     for (int b = 0; b < batch_size; ++b) {
       const int16_t* r = zr + b * 2 * units + units;
       for (int i = 0; i < units; ++i) {
@@ -763,13 +838,18 @@ void GruStep(const GruParams& params, const GruInt8Params& int8_params,
     }
     MatMul<int16_t, int64_t>(reset_hidden_state, /*input_zero_point=*/0,
                              int8_params.candidate_recurrent, batch_size, units,
-                             candidate_weights, units, nullptr, hh);
+                             recurrent_weights + 2 * units * units, units,
+                             nullptr, h);
+    for (int i = 0; i < state_size; ++i) {
+      h[i] = AddParts(candidate_projection[i], h[i]);
+    }
+    ApplyActivation(params.activation, state_size, h);
+
+    z = zr;
+    hh = h;
+    z_stride = 2 * units;
+    hh_stride = units;
   }
-  // Then hh = activation(x_h + recurrent part), as for the gates.
-  for (int i = 0; i < state_size; ++i) {
-    hh[i] = AddParts(candidate_projection[i], hh[i]);
-  }
-  ApplyActivation(params.activation, state_size, hh);
 
   // New hidden state: h = z * h_tm1 + (1 - z) * hh.
   //
@@ -790,17 +870,18 @@ void GruStep(const GruParams& params, const GruInt8Params& int8_params,
   // same element of hidden_state_out, so the two may be the same buffer.
   const int32_t one = 1 << gate_bits;
   for (int b = 0; b < batch_size; ++b) {
-    const int16_t* z = zr + b * 2 * units;
+    const int16_t* z_b = z + b * z_stride;
+    const int16_t* hh_b = hh + b * hh_stride;
     for (int i = 0; i < units; ++i) {
       const int index = b * units + i;
       const int32_t previous =
           (hidden_state_in[index] - state_zero_point) * (1 << kStateExtraBits);
       const int32_t candidate = MultiplyByQuantizedMultiplier(
-          static_cast<int32_t>(hh[index]),
+          static_cast<int32_t>(hh_b[i]),
           int8_params.candidate_to_state.multiplier,
           int8_params.candidate_to_state.shift);
-      const int64_t sum = static_cast<int64_t>(z[i]) * previous +
-                          static_cast<int64_t>(one - z[i]) * candidate;
+      const int64_t sum = static_cast<int64_t>(z_b[i]) * previous +
+                          static_cast<int64_t>(one - z_b[i]) * candidate;
       const int64_t state =
           RoundingRightShift(sum, gate_bits + kStateExtraBits) +
           state_zero_point;
@@ -823,11 +904,16 @@ namespace {
 // so each step does only the recurrent part, as in the unfused CustomGRU.
 //
 // Shared by the float and int8 versions of GruSequence(), which provide:
+//   hidden_state: where the hidden state is kept from step to step,
+//     (batch_size, U). Without return_sequences it must be the output, which is
+//     then the final hidden state and needs no copy. With return_sequences it
+//     is a part of the scratch buffer: the output cannot be used, because there
+//     the values of one time step are not contiguous for more than one batch.
 //   kernel_weights, recurrent_weights and time_major_input: their parts of the
 //     scratch buffer.
 //   project_input(input, rows): multiplies the rows of input by kernel_weights
 //     and adds the input bias, writing the input projection.
-//   step(t): GruStep() for time step t, updating final_hidden_state in place.
+//   step(t): GruStep() for time step t, updating hidden_state in place.
 // Only these differ between the two: the rest moves values without computing
 // anything, so it is the same for float and int8 (T), and sharing it keeps the
 // two versions from diverging. They are lambdas of the callers because the int8
@@ -835,13 +921,14 @@ namespace {
 template <typename T, typename ProjectInput, typename Step>
 void RunSequence(const GruParams& params, const T* input,
                  const T* initial_hidden_state, const T* kernel,
-                 const T* recurrent_kernel, T* output, T* final_hidden_state,
+                 const T* recurrent_kernel, T* output, T* hidden_state,
                  T* kernel_weights, T* recurrent_weights, T* time_major_input,
                  ProjectInput project_input, Step step) {
   TFLITE_DCHECK_GT(params.batch_size, 0);
   TFLITE_DCHECK_GE(params.time_steps, 0);
   TFLITE_DCHECK_GT(params.input_size, 0);
   TFLITE_DCHECK_GT(params.units, 0);
+  TFLITE_DCHECK(params.return_sequences || hidden_state == output);
 
   const int batch_size = params.batch_size;
   const int time_steps = params.time_steps;
@@ -879,13 +966,11 @@ void RunSequence(const GruParams& params, const T* input,
   // time step, at the cost of holding every step's projection in scratch.
   project_input(input, time_steps * batch_size);
 
-  // The hidden state is carried from step to step in final_hidden_state,
-  // which GruStep() updates in place; after the last step it holds the final
-  // hidden state. When the caller passes the same buffer for the initial and
-  // final hidden state, it already holds the initial state.
-  if (final_hidden_state != initial_hidden_state) {
-    std::memcpy(final_hidden_state, initial_hidden_state,
-                state_size * sizeof(T));
+  // The hidden state is carried from step to step in hidden_state, which
+  // GruStep() updates in place. When the caller passes the same buffer for the
+  // initial hidden state and the output, it already holds the initial state.
+  if (hidden_state != initial_hidden_state) {
+    std::memcpy(hidden_state, initial_hidden_state, state_size * sizeof(T));
   }
 
   for (int t = 0; t < time_steps; ++t) {
@@ -904,15 +989,9 @@ void RunSequence(const GruParams& params, const T* input,
       // scratch and an extra pass over the output.
       for (int b = 0; b < batch_size; ++b) {
         std::memcpy(output + (b * time_steps + t) * units,
-                    final_hidden_state + b * units, units * sizeof(T));
+                    hidden_state + b * units, units * sizeof(T));
       }
     }
-  }
-
-  // Without return_sequences, the output is just the final hidden state,
-  // (batch_size, U). The caller may pass the same buffer for both.
-  if (!params.return_sequences && output != final_hidden_state) {
-    std::memcpy(output, final_hidden_state, state_size * sizeof(T));
   }
 }
 
@@ -921,8 +1000,7 @@ void RunSequence(const GruParams& params, const T* input,
 void GruSequence(const GruParams& params, const float* input,
                  const float* initial_hidden_state, const float* kernel,
                  const float* recurrent_kernel, const float* input_bias,
-                 const float* recurrent_bias, float* output,
-                 float* final_hidden_state, float* scratch) {
+                 const float* recurrent_bias, float* output, float* scratch) {
   // Scratch buffer layout, in order (sizes in floats):
   //   kernel_weights:    3U * input_size, the kernel transposed
   //   recurrent_weights: 3U * U, the recurrent kernel transposed
@@ -930,6 +1008,8 @@ void GruSequence(const GruParams& params, const float* input,
   //                      batch_size > 1, else empty
   //   input_projection:  time_steps * batch_size * 3U, the input projection
   //                      of every time step, time-major
+  //   state_scratch:     batch_size * U, the hidden state between time steps,
+  //                      when return_sequences is true, else empty
   //   step_scratch:      GruStepScratchBufferSize() bytes, for GruStep()
   float* kernel_weights = scratch;
   float* recurrent_weights = kernel_weights + KernelScratchSize(params);
@@ -937,20 +1017,22 @@ void GruSequence(const GruParams& params, const float* input,
       recurrent_weights + RecurrentKernelScratchSize(params);
   float* input_projection =
       time_major_input + TimeMajorInputScratchSize(params);
-  float* step_scratch = input_projection + InputProjectionScratchSize(params);
+  float* state_scratch = input_projection + InputProjectionScratchSize(params);
+  float* step_scratch = state_scratch + HiddenStateScratchSize(params);
+  float* hidden_state = params.return_sequences ? state_scratch : output;
 
   const int gate_size = 3 * params.units;
   RunSequence(
       params, input, initial_hidden_state, kernel, recurrent_kernel, output,
-      final_hidden_state, kernel_weights, recurrent_weights, time_major_input,
+      hidden_state, kernel_weights, recurrent_weights, time_major_input,
       [&](const float* time_major, int rows) {
         MatMul(time_major, rows, params.input_size, kernel_weights, gate_size,
                input_bias, input_projection);
       },
       [&](int t) {
         GruStep(params, input_projection + t * params.batch_size * gate_size,
-                final_hidden_state, recurrent_weights, recurrent_bias,
-                final_hidden_state, step_scratch);
+                hidden_state, recurrent_weights, recurrent_bias, hidden_state,
+                step_scratch);
       });
 }
 
@@ -958,37 +1040,60 @@ void GruSequence(const GruParams& params, const GruInt8Params& int8_params,
                  const int8_t* input, const int8_t* initial_hidden_state,
                  const int8_t* kernel, const int8_t* recurrent_kernel,
                  const int32_t* input_bias, const int32_t* recurrent_bias,
-                 int8_t* output, int8_t* final_hidden_state, int16_t* scratch) {
+                 int8_t* output, int32_t* scratch) {
   const int units = params.units;
   const int state_size = params.batch_size * units;
 
   // Scratch buffer layout, in order (sizes in values of the given type):
-  //   gate_projection:      int16, time_steps * batch_size * 2U
-  //   candidate_projection: int16, time_steps * batch_size * U
-  //   step_scratch:         int16, GruStepInt8ScratchBufferSize() bytes
-  //   kernel_weights:       int8, 3U * input_size
-  //   recurrent_weights:    int8, 3U * U
-  //   time_major_input:     int8, time_steps * batch_size * input_size when
-  //                         batch_size > 1, else empty
+  //   recurrent_multipliers: int32, 3U when reset_after is true, else empty
+  //   recurrent_shifts:      int, 3U when reset_after is true, else empty
+  //   gate_projection:       int16, time_steps * batch_size * 2U
+  //   candidate_projection:  int16, time_steps * batch_size * U
+  //   step_scratch:          int16, GruStepInt8ScratchBufferSize() bytes
+  //   kernel_weights:        int8, 3U * input_size
+  //   recurrent_weights:     int8, 3U * U
+  //   time_major_input:      int8, time_steps * batch_size * input_size when
+  //                          batch_size > 1, else empty
+  //   state_scratch:         int8, batch_size * U when return_sequences is
+  //                          true, else empty
   //
-  // These are the parts of the float version, in a different order: the int16
-  // ones are first, so that they are aligned whatever the sizes of the int8
-  // ones, without padding. The input projection is in two parts because the
-  // candidate hidden state can have a different format from the gates: see
-  // GruStep().
-  int16_t* gate_projection = scratch;
+  // These are the parts of the float version and the multipliers, in the order
+  // of the size of their type, so that each is aligned whatever the sizes of
+  // the others, without padding. The input projection is in two parts because
+  // the candidate hidden state can have a different format from the gates.
+  int32_t* recurrent_multipliers = scratch;
+  int* recurrent_shifts = reinterpret_cast<int*>(
+      recurrent_multipliers + RecurrentMultiplierScratchSize(params));
+  int16_t* gate_projection = reinterpret_cast<int16_t*>(
+      recurrent_shifts + RecurrentMultiplierScratchSize(params));
   int16_t* candidate_projection =
       gate_projection + params.time_steps * 2 * state_size;
-  int16_t* step_scratch = scratch + InputProjectionScratchSize(params);
+  int16_t* step_scratch = gate_projection + InputProjectionScratchSize(params);
   int8_t* kernel_weights = reinterpret_cast<int8_t*>(step_scratch) +
                            GruStepInt8ScratchBufferSize(params);
   int8_t* recurrent_weights = kernel_weights + KernelScratchSize(params);
   int8_t* time_major_input =
       recurrent_weights + RecurrentKernelScratchSize(params);
+  int8_t* state_scratch = time_major_input + TimeMajorInputScratchSize(params);
+  int8_t* hidden_state = params.return_sequences ? state_scratch : output;
+
+  // The multiplier of each row of recurrent_weights, for the single matrix
+  // multiply that GruStep() does when reset_after is true. The first 2U rows
+  // are those of the update and reset gates, and the last U the candidate's.
+  // They are the same for every time step, so they are set here and not there.
+  // They are in scratch because their number depends on the layer, and
+  // GruInt8Params, which is meant to be kept between calls, has a fixed size.
+  for (int i = 0; i < RecurrentMultiplierScratchSize(params); ++i) {
+    const GruInt8Params::Multiplier& multiplier =
+        i < 2 * units ? int8_params.gate_recurrent
+                      : int8_params.candidate_recurrent;
+    recurrent_multipliers[i] = multiplier.multiplier;
+    recurrent_shifts[i] = multiplier.shift;
+  }
 
   RunSequence(
       params, input, initial_hidden_state, kernel, recurrent_kernel, output,
-      final_hidden_state, kernel_weights, recurrent_weights, time_major_input,
+      hidden_state, kernel_weights, recurrent_weights, time_major_input,
       [&](const int8_t* time_major, int rows) {
         // The input part of every activation's input, for all time steps. One
         // matrix multiply for the update and reset gates, which are the first
@@ -1005,9 +1110,9 @@ void GruSequence(const GruParams& params, const GruInt8Params& int8_params,
       },
       [&](int t) {
         GruStep(params, int8_params, gate_projection + t * 2 * state_size,
-                candidate_projection + t * state_size, final_hidden_state,
-                recurrent_weights, recurrent_bias, final_hidden_state,
-                step_scratch);
+                candidate_projection + t * state_size, hidden_state,
+                recurrent_weights, recurrent_bias, recurrent_multipliers,
+                recurrent_shifts, hidden_state, step_scratch);
       });
 }
 

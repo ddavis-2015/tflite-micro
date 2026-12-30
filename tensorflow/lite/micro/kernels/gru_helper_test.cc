@@ -28,8 +28,8 @@ limitations under the License.
 // Tests of gru_helper.h that need no TFLM interpreter or tensors.
 //
 // The float tests are of the GruSequence() calls that gru_helper.h allows but
-// the GRU kernel never makes: null biases, and buffers shared by the hidden
-// states and the output. gru_test.cc checks the computed values against
+// the GRU kernel never makes: null biases, and one buffer for the initial
+// hidden state and the output. gru_test.cc checks the computed values against
 // keras.layers.GRU, so these tests only check that such a call gives exactly
 // the same results as the equivalent one with zero biases or separate buffers.
 //
@@ -40,7 +40,7 @@ limitations under the License.
 // quantized, and each time step of the int8 GruSequence() is compared with the
 // float one starting from the same int8 state (see TestInt8()). The rest of the
 // int8 tests check what that comparison cannot: values outside the range of the
-// int16 formats, bad quantization, null biases and shared buffers.
+// int16 formats, bad quantization, null biases and a shared buffer.
 //
 // Names of the form TestX() are the bodies of the tests, which are run by the
 // TEST()s at the end of the file for the different modes of the layer.
@@ -96,16 +96,16 @@ micro::GruParams MakeParams(bool reset_after, bool return_sequences) {
 }
 
 // Runs the float GruSequence() on the test data. The biases and the buffers of
-// the states and the output are parameters because they are what the float
-// tests vary. The scratch buffer is a fixed size that is checked against the
-// size asked for, because the tests have no arena to allocate it from.
+// the initial state and the output are parameters because they are what the
+// float tests vary. The scratch buffer is a fixed size that is checked against
+// the size asked for, because the tests have no arena to allocate it from.
 void RunGruSequence(const micro::GruParams& params, const float* initial_state,
                     const float* input_bias, const float* recurrent_bias,
-                    float* output, float* final_state) {
+                    float* output) {
   float scratch[128];
   ASSERT_LE(micro::GruSequenceScratchBufferSize(params), sizeof(scratch));
   micro::GruSequence(params, kInput, initial_state, kKernel, kRecurrentKernel,
-                     input_bias, recurrent_bias, output, final_state, scratch);
+                     input_bias, recurrent_bias, output, scratch);
 }
 
 // Checks that two arrays are exactly equal. No tolerance is needed, even for
@@ -118,47 +118,32 @@ void ExpectSame(const T* expected, const T* actual, int size) {
   }
 }
 
-// Checks that the initial and the final hidden state can be the same buffer, as
-// gru_helper.h allows, so that a caller can keep the state in one place from
-// call to call. GruSequence() then updates the state in place from the first
-// time step on, instead of copying the initial state first. The expected
-// results are those of the same call with separate buffers.
-void TestSharedStates(bool reset_after) {
-  const micro::GruParams params =
-      MakeParams(reset_after, /*return_sequences=*/true);
-  float expected_output[kSequenceSize];
-  float expected_state[kStateSize];
-  RunGruSequence(params, kInitialState, kInputBias, kRecurrentBias,
-                 expected_output, expected_state);
+// Checks that the initial hidden state and the output can be the same buffer,
+// as gru_helper.h allows without return_sequences, so that a caller can keep
+// the state in one place from call to call. GruSequence() then updates the
+// state in place from the first time step on, instead of copying the initial
+// state first. The expected results are those of the same call with separate
+// buffers, and also the last time step of the call with return_sequences: there
+// the hidden state is kept in the scratch buffer instead of the output, which
+// must make no difference.
+void TestSharedBuffer(bool reset_after) {
+  float sequence[kSequenceSize];
+  RunGruSequence(MakeParams(reset_after, /*return_sequences=*/true),
+                 kInitialState, kInputBias, kRecurrentBias, sequence);
 
-  float output[kSequenceSize];
-  float state[kStateSize];
-  for (int i = 0; i < kStateSize; ++i) {
-    state[i] = kInitialState[i];
-  }
-  RunGruSequence(params, state, kInputBias, kRecurrentBias, output, state);
-  ExpectSame(expected_output, output, kSequenceSize);
-  ExpectSame(expected_state, state, kStateSize);
-}
-
-// Checks that the output and the final hidden state can be the same buffer, for
-// a caller that needs only one of them. It is only possible without
-// return_sequences, when both are the last hidden state. The expected results
-// are those of the same call with separate buffers, which also have to equal
-// each other.
-void TestSharedOutput(bool reset_after) {
   const micro::GruParams params =
       MakeParams(reset_after, /*return_sequences=*/false);
-  float expected_output[kStateSize];
-  float expected_state[kStateSize];
-  RunGruSequence(params, kInitialState, kInputBias, kRecurrentBias,
-                 expected_output, expected_state);
-  ExpectSame(expected_state, expected_output, kStateSize);
+  float expected[kStateSize];
+  RunGruSequence(params, kInitialState, kInputBias, kRecurrentBias, expected);
+  for (int b = 0; b < kBatchSize; ++b) {
+    ExpectSame(sequence + (b * kTimeSteps + kTimeSteps - 1) * kUnits,
+               expected + b * kUnits, kUnits);
+  }
 
   float shared[kStateSize];
-  RunGruSequence(params, kInitialState, kInputBias, kRecurrentBias, shared,
-                 shared);
-  ExpectSame(expected_state, shared, kStateSize);
+  std::copy(kInitialState, kInitialState + kStateSize, shared);
+  RunGruSequence(params, shared, kInputBias, kRecurrentBias, shared);
+  ExpectSame(expected, shared, kStateSize);
 }
 
 // Checks that a null bias gives the same results as a bias of zeros. The two
@@ -170,21 +155,16 @@ void TestNullBiases(bool reset_after) {
   const micro::GruParams params =
       MakeParams(reset_after, /*return_sequences=*/true);
   float expected_output[kSequenceSize];
-  float expected_state[kStateSize];
   float output[kSequenceSize];
-  float state[kStateSize];
 
   RunGruSequence(params, kInitialState, kZeroBias, kRecurrentBias,
-                 expected_output, expected_state);
-  RunGruSequence(params, kInitialState, nullptr, kRecurrentBias, output, state);
+                 expected_output);
+  RunGruSequence(params, kInitialState, nullptr, kRecurrentBias, output);
   ExpectSame(expected_output, output, kSequenceSize);
-  ExpectSame(expected_state, state, kStateSize);
 
-  RunGruSequence(params, kInitialState, kInputBias, kZeroBias, expected_output,
-                 expected_state);
-  RunGruSequence(params, kInitialState, kInputBias, nullptr, output, state);
+  RunGruSequence(params, kInitialState, kInputBias, kZeroBias, expected_output);
+  RunGruSequence(params, kInitialState, kInputBias, nullptr, output);
   ExpectSame(expected_output, output, kSequenceSize);
-  ExpectSame(expected_state, state, kStateSize);
 }
 
 // The test data quantized for the int8 GruSequence(), by MakeInt8TestData().
@@ -238,9 +218,8 @@ void MakeInt8TestData(const micro::GruParams& params, Int8TestData* data) {
   micro::GruParams sequence_params = params;
   sequence_params.return_sequences = true;
   float output[kSequenceSize];
-  float final_state[kStateSize];
   RunGruSequence(sequence_params, kInitialState, kInputBias, kRecurrentBias,
-                 output, final_state);
+                 output);
 
   float input_min = 0.0f;
   float input_max = 0.0f;
@@ -280,29 +259,27 @@ void MakeInt8TestData(const micro::GruParams& params, Int8TestData* data) {
 }
 
 // Runs the int8 GruSequence() on data. As for RunGruSequence(), the biases and
-// the buffers of the states and the output are what the tests vary.
+// the buffers of the initial state and the output are what the tests vary.
 //
-// It also checks the size of the scratch buffer. The value after the end of the
+// It also checks the size of the scratch buffer. The byte after the end of the
 // size asked for is set to an arbitrary guard value, which has to be there
-// afterwards. The int8 buffer is divided into parts of two types, so a mistake
-// in its size is easier to make than in the float one, and would otherwise only
-// overwrite memory that belongs to something else.
+// afterwards. The int8 buffer is divided into parts of several types, so a
+// mistake in its size is easier to make than in the float one, and would
+// otherwise only overwrite memory that belongs to something else.
 void RunInt8GruSequence(const micro::GruParams& params,
                         const Int8TestData& data, const int8_t* initial_state,
                         const int32_t* input_bias,
-                        const int32_t* recurrent_bias, int8_t* output,
-                        int8_t* final_state) {
-  int16_t scratch[128];
-  constexpr int16_t kGuard = 12345;
+                        const int32_t* recurrent_bias, int8_t* output) {
+  int32_t scratch[128];
+  constexpr int8_t kGuard = 123;
   const size_t scratch_size = micro::GruSequenceInt8ScratchBufferSize(params);
-  // The size can be odd, because it includes int8 values: round it up.
-  const size_t guard_index = (scratch_size + 1) / sizeof(int16_t);
-  ASSERT_LT(guard_index, sizeof(scratch) / sizeof(scratch[0]));
-  scratch[guard_index] = kGuard;
+  ASSERT_LT(scratch_size, sizeof(scratch));
+  int8_t* scratch_end = reinterpret_cast<int8_t*>(scratch) + scratch_size;
+  *scratch_end = kGuard;
   micro::GruSequence(params, data.int8_params, data.input, initial_state,
                      data.kernel, data.recurrent_kernel, input_bias,
-                     recurrent_bias, output, final_state, scratch);
-  EXPECT_EQ(kGuard, scratch[guard_index]);
+                     recurrent_bias, output, scratch);
+  EXPECT_EQ(kGuard, *scratch_end);
 }
 
 // Converts quantized values back to float, for the float layer that the int8
@@ -354,9 +331,8 @@ void TestInt8(const micro::GruParams& params, float tolerance) {
   micro::GruParams sequence_params = params;
   sequence_params.return_sequences = true;
   int8_t output[kSequenceSize];
-  int8_t final_state[kStateSize];
   RunInt8GruSequence(sequence_params, data, data.initial_state, data.input_bias,
-                     data.recurrent_bias, output, final_state);
+                     data.recurrent_bias, output);
 
   // The tensors of the float layer.
   float input[kBatchSize * kTimeSteps * kInputSize];
@@ -400,7 +376,7 @@ void TestInt8(const micro::GruParams& params, float tolerance) {
               sizeof(scratch));
     micro::GruSequence(step_params, step_input, float_state, kernel,
                        recurrent_kernel, input_bias, recurrent_bias,
-                       float_state, float_state, scratch);
+                       float_state, scratch);
 
     for (int b = 0; b < batch_size; ++b) {
       for (int i = 0; i < kUnits; ++i) {
@@ -422,14 +398,11 @@ void TestInt8(const micro::GruParams& params, float tolerance) {
   // use when it is overwritten.
   EXPECT_EQ(micro::GruStepScratchBufferSize(params) / sizeof(float),
             micro::GruStepInt8ScratchBufferSize(params) / sizeof(int16_t));
-  // The final state is the last time step, and is also the output when only the
-  // last one is returned.
-  ExpectSame(state, final_state, state_size);
+  // The output is the last time step when only that one is returned.
   sequence_params.return_sequences = false;
   RunInt8GruSequence(sequence_params, data, data.initial_state, data.input_bias,
-                     data.recurrent_bias, output, final_state);
+                     data.recurrent_bias, output);
   ExpectSame(state, output, state_size);
-  ExpectSame(state, final_state, state_size);
 }
 
 // Runs TestInt8() with the given activations, for both values of reset_after.
@@ -447,31 +420,27 @@ void TestInt8Activations(TfLiteFusedActivation activation,
   }
 }
 
-// The int8 version of TestSharedStates() and TestSharedOutput(), in one: a
-// single buffer is the initial state, the final state and the output. The
-// expected results are those of the same call with separate buffers.
-void TestInt8SharedBuffers(bool reset_after) {
+// The int8 version of TestSharedBuffer(). TestInt8() has already compared the
+// output with the last time step of the whole sequence.
+void TestInt8SharedBuffer(bool reset_after) {
   const micro::GruParams params =
       MakeParams(reset_after, /*return_sequences=*/false);
   Int8TestData data;
   MakeInt8TestData(params, &data);
-  int8_t expected_output[kStateSize];
-  int8_t expected_state[kStateSize];
+  int8_t expected[kStateSize];
   RunInt8GruSequence(params, data, data.initial_state, data.input_bias,
-                     data.recurrent_bias, expected_output, expected_state);
-  ExpectSame(expected_state, expected_output, kStateSize);
+                     data.recurrent_bias, expected);
 
-  // One buffer for the initial state, the final state and the output.
   int8_t shared[kStateSize];
   std::copy(data.initial_state, data.initial_state + kStateSize, shared);
   RunInt8GruSequence(params, data, shared, data.input_bias, data.recurrent_bias,
-                     shared, shared);
-  ExpectSame(expected_state, shared, kStateSize);
+                     shared);
+  ExpectSame(expected, shared, kStateSize);
 }
 
 // The int8 version of TestNullBiases(). It is needed as well because the int8
-// version divides each bias in two, for the gates and for the candidate hidden
-// state, and must not compute an address from a null one.
+// version divides the input bias in two, for the gates and for the candidate
+// hidden state, and must not compute an address from a null one.
 void TestInt8NullBiases(bool reset_after) {
   const micro::GruParams params =
       MakeParams(reset_after, /*return_sequences=*/true);
@@ -479,23 +448,19 @@ void TestInt8NullBiases(bool reset_after) {
   MakeInt8TestData(params, &data);
   const int32_t zero_bias[kGateSize] = {};
   int8_t expected_output[kSequenceSize];
-  int8_t expected_state[kStateSize];
   int8_t output[kSequenceSize];
-  int8_t state[kStateSize];
 
   RunInt8GruSequence(params, data, data.initial_state, zero_bias,
-                     data.recurrent_bias, expected_output, expected_state);
+                     data.recurrent_bias, expected_output);
   RunInt8GruSequence(params, data, data.initial_state, nullptr,
-                     data.recurrent_bias, output, state);
+                     data.recurrent_bias, output);
   ExpectSame(expected_output, output, kSequenceSize);
-  ExpectSame(expected_state, state, kStateSize);
 
   RunInt8GruSequence(params, data, data.initial_state, data.input_bias,
-                     zero_bias, expected_output, expected_state);
+                     zero_bias, expected_output);
   RunInt8GruSequence(params, data, data.initial_state, data.input_bias, nullptr,
-                     output, state);
+                     output);
   ExpectSame(expected_output, output, kSequenceSize);
-  ExpectSame(expected_state, state, kStateSize);
 }
 
 // Runs one int8 time step with one unit, one input and a linear candidate
@@ -534,15 +499,12 @@ void TestInt8Saturation(TfLiteFusedActivation recurrent_activation,
     micro::GruInt8Params int8_params;
     ASSERT_TRUE(micro::PrepareGruInt8(params, quantization, &int8_params));
     int8_t output[1];
-    int8_t final_state[1];
-    int16_t scratch[16];
+    int32_t scratch[16];
     ASSERT_LE(micro::GruSequenceInt8ScratchBufferSize(params), sizeof(scratch));
     micro::GruSequence(params, int8_params, input, initial_state, kernel,
                        recurrent_kernel, /*input_bias=*/nullptr,
-                       /*recurrent_bias=*/nullptr, output, final_state,
-                       scratch);
+                       /*recurrent_bias=*/nullptr, output, scratch);
     EXPECT_EQ(expected, output[0]);
-    EXPECT_EQ(expected, final_state[0]);
   }
 }
 
@@ -681,11 +643,10 @@ TEST(GruHelperTest, Int8Saturation) {
   }
 }
 
-// The buffers that gru_helper.h allows to be the same: see
-// TestInt8SharedBuffers().
-TEST(GruHelperTest, Int8SharedBuffers) {
-  tflite::testing::TestInt8SharedBuffers(/*reset_after=*/true);
-  tflite::testing::TestInt8SharedBuffers(/*reset_after=*/false);
+// The buffers that gru_helper.h allows to be the same: see TestSharedBuffer().
+TEST(GruHelperTest, Int8SharedBuffer) {
+  tflite::testing::TestInt8SharedBuffer(/*reset_after=*/true);
+  tflite::testing::TestInt8SharedBuffer(/*reset_after=*/false);
 }
 
 // The two activations with a table, each in the place where it is not used by
@@ -711,20 +672,12 @@ TEST(GruHelperTest, NullBiasesResetBefore) {
   tflite::testing::TestNullBiases(/*reset_after=*/false);
 }
 
-TEST(GruHelperTest, SharedOutputResetAfter) {
-  tflite::testing::TestSharedOutput(/*reset_after=*/true);
+TEST(GruHelperTest, SharedBufferResetAfter) {
+  tflite::testing::TestSharedBuffer(/*reset_after=*/true);
 }
 
-TEST(GruHelperTest, SharedOutputResetBefore) {
-  tflite::testing::TestSharedOutput(/*reset_after=*/false);
-}
-
-TEST(GruHelperTest, SharedStatesResetAfter) {
-  tflite::testing::TestSharedStates(/*reset_after=*/true);
-}
-
-TEST(GruHelperTest, SharedStatesResetBefore) {
-  tflite::testing::TestSharedStates(/*reset_after=*/false);
+TEST(GruHelperTest, SharedBufferResetBefore) {
+  tflite::testing::TestSharedBuffer(/*reset_after=*/false);
 }
 
 TF_LITE_MICRO_TESTS_MAIN

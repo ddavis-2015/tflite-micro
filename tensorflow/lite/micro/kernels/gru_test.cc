@@ -48,12 +48,12 @@ namespace {
 //   layer = keras.layers.GRU(U, activation=activation,
 //                            recurrent_activation=recurrent_activation,
 //                            return_sequences=return_sequences,
-//                            return_state=True, reset_after=reset_after)
+//                            reset_after=reset_after)
 //   layer.build((B, T, I))
 //   bias = np.stack([input_bias, recurrent_bias]) if reset_after
 //          else input_bias
 //   layer.set_weights([kernel, recurrent_kernel, bias])
-//   output, final_state = layer(input, initial_state=initial_state)
+//   output = layer(input, initial_state=initial_state)
 // The activation, recurrent_activation and reset_after used are given with each
 // set of expected outputs. With reset_after=False, Keras has no recurrent bias
 // and the kernel must ignore its recurrent bias input. The values were printed
@@ -85,13 +85,12 @@ const float kGoldenSequence[] = {0.071207188f,  0.21385533f,  0.051748399f,
                                  0.41185513f,   0.037714377f, 0.39749086f,
                                  0.14447626f,   0.086338133f, 0.066819966f,
                                  -0.083530858f, 0.028877191f, -0.32355976f};
-// Final state, (batch_size, units); also the output of the layer with
-// return_sequences=False.
-const float kGoldenFinalState[] = {0.037714377f, 0.39749086f, 0.028877191f,
+// Output of the same layer with return_sequences=False, (batch_size, units):
+// the last time step of each batch.
+const float kGoldenLastOutput[] = {0.037714377f, 0.39749086f, 0.028877191f,
                                    -0.32355976f};
 
-// Outputs with return_sequences=True for other layer settings. The final states
-// are the last time step of each batch.
+// Outputs with return_sequences=True for other layer settings.
 //
 // activation="tanh", recurrent_activation="sigmoid", reset_after=False.
 const float kGoldenResetBefore[] = {0.082621865f,  0.24012199f,  0.071277611f,
@@ -152,10 +151,10 @@ GruOptions MakeOptions(int activation, int recurrent_activation,
 }
 
 constexpr int kInputsSize = 6;
-constexpr int kOutputsSize = 2;
+constexpr int kOutputsSize = 1;
 constexpr int kTensorsSize = kInputsSize + kOutputsSize;
 
-// Indices of the kernel's tensors: its inputs, then its outputs.
+// Indices of the kernel's tensors: its inputs, then its output.
 constexpr int kInputIndex = 0;
 constexpr int kInitialStateIndex = 1;
 constexpr int kKernelIndex = 2;
@@ -163,21 +162,22 @@ constexpr int kRecurrentKernelIndex = 3;
 constexpr int kInputBiasIndex = 4;
 constexpr int kRecurrentBiasIndex = 5;
 constexpr int kOutputIndex = 6;
-constexpr int kFinalStateIndex = 7;
 
 // Runs the GRU kernel on tensors, which are in the order of the indices above,
 // with the given custom options. Returns the status of InitAndPrepare(), or of
-// Invoke() if preparation succeeded.
+// Invoke() if preparation succeeded. outputs_size is 2 only to check that a
+// second output, which follows the first one in tensors, is rejected.
 TfLiteStatus RunGruTensors(const char* options, size_t options_size,
-                           TfLiteTensor* tensors) {
+                           TfLiteTensor* tensors,
+                           int outputs_size = kOutputsSize) {
   int inputs_array_data[] = {kInputsSize, 0, 1, 2, 3, 4, 5};
   TfLiteIntArray* inputs_array = IntArrayFromInts(inputs_array_data);
-  int outputs_array_data[] = {kOutputsSize, 6, 7};
+  int outputs_array_data[] = {outputs_size, 6, 7};
   TfLiteIntArray* outputs_array = IntArrayFromInts(outputs_array_data);
 
   const TFLMRegistration registration = Register_GRU();
-  micro::KernelRunner runner(registration, tensors, kTensorsSize, inputs_array,
-                             outputs_array,
+  micro::KernelRunner runner(registration, tensors, kInputsSize + outputs_size,
+                             inputs_array, outputs_array,
                              /*builtin_data=*/nullptr);
 
   const TfLiteStatus status = runner.InitAndPrepare(options, options_size);
@@ -188,12 +188,11 @@ TfLiteStatus RunGruTensors(const char* options, size_t options_size,
 }
 
 // Runs the GRU kernel on the float32 test data with the given custom options.
-// output_dims_data is the shape of output 0; the final state is written to
-// final_state_data. With batch_size 1, only the first batch of the test data is
-// used. Returns the status of RunGruTensors().
+// output_dims_data is the shape of the output. With batch_size 1, only the
+// first batch of the test data is used. Returns the status of RunGruTensors().
 TfLiteStatus RunGru(const char* options, size_t options_size,
                     int* output_dims_data, float* output_data,
-                    float* final_state_data, int batch_size = 2) {
+                    int batch_size = 2) {
   int input_dims_data[] = {3, batch_size, 3, 2};
   int state_dims_data[] = {2, batch_size, 2};
   TfLiteTensor tensors[kTensorsSize] = {
@@ -205,40 +204,31 @@ TfLiteStatus RunGru(const char* options, size_t options_size,
       CreateTensor(kInputBiasData, IntArrayFromInts(kBiasDims)),
       CreateTensor(kRecurrentBiasData, IntArrayFromInts(kBiasDims)),
       CreateTensor(output_data, IntArrayFromInts(output_dims_data)),
-      CreateTensor(final_state_data, IntArrayFromInts(state_dims_data)),
   };
   return RunGruTensors(options, options_size, tensors);
 }
 
 // Runs the GRU kernel with the custom options for the Keras defaults.
 TfLiteStatus RunDefaultGru(int* output_dims_data, float* output_data,
-                           float* final_state_data, int batch_size = 2) {
+                           int batch_size = 2) {
   const GruOptions options =
       MakeOptions(kTfLiteActTanh, kTfLiteActSigmoid, /*reset_after=*/true);
   return RunGru(options.data, kOptionsSize, output_dims_data, output_data,
-                final_state_data, batch_size);
+                batch_size);
 }
 
 // Runs the GRU kernel, returning sequences, with the given layer settings and
-// checks its outputs against golden_sequence.
+// checks its output against golden_sequence.
 void TestGruSettings(int activation, int recurrent_activation, bool reset_after,
                      const float* golden_sequence) {
   const GruOptions options =
       MakeOptions(activation, recurrent_activation, reset_after);
   float output_data[12];
-  float final_state_data[4];
-  ASSERT_EQ(kTfLiteOk, RunGru(options.data, kOptionsSize, kSequenceDims,
-                              output_data, final_state_data));
+  ASSERT_EQ(kTfLiteOk,
+            RunGru(options.data, kOptionsSize, kSequenceDims, output_data));
 
   for (int i = 0; i < 12; ++i) {
     EXPECT_NEAR(golden_sequence[i], output_data[i], kTolerance);
-  }
-  // The final state of batch b is its last time step, golden_sequence[b, 2, :].
-  for (int b = 0; b < 2; ++b) {
-    for (int u = 0; u < 2; ++u) {
-      EXPECT_NEAR(golden_sequence[(b * 3 + 2) * 2 + u],
-                  final_state_data[b * 2 + u], kTolerance);
-    }
   }
 }
 
@@ -246,7 +236,7 @@ void TestGruSettings(int activation, int recurrent_activation, bool reset_after,
 // would.
 //   - input: values in [-1.375, 1.375], so scale 2.75 / 255 and zero point 0
 //     (-0.5 rounded).
-//   - states and output: the range of the initial state and the expected
+//   - initial state and output: the range of the initial state and the expected
 //     outputs, extended to include 0, mapped to [-128, 127].
 //   - weights: the largest absolute values, 0.4 and 0.5, mapped to 127.
 //   - biases: int32, with the product of the scales of what they are added to.
@@ -268,13 +258,12 @@ struct Int8Gru {
   int32_t input_bias[6];
   int32_t recurrent_bias[6];
   int8_t output[12];
-  int8_t final_state[4];
   TfLiteTensor tensors[kTensorsSize];
 };
 
-// Sets up gru for a layer whose expected float outputs, with
-// return_sequences=True, are golden_sequence. output_dims_data is the shape of
-// output 0. With batch_size 1, only the first batch of the test data is used.
+// Sets up gru for a layer whose expected float output, with
+// return_sequences=True, is golden_sequence. output_dims_data is the shape of
+// the output. With batch_size 1, only the first batch of the test data is used.
 void MakeInt8Gru(const float* golden_sequence, int* output_dims_data,
                  Int8Gru* gru, int batch_size = 2) {
   const int input_dims[] = {3, batch_size, 3, 2};
@@ -317,9 +306,6 @@ void MakeInt8Gru(const float* golden_sequence, int* output_dims_data,
   tensors[kOutputIndex] =
       CreateQuantizedTensor(gru->output, IntArrayFromInts(output_dims_data),
                             gru->state_scale, gru->state_zero_point);
-  tensors[kFinalStateIndex] =
-      CreateQuantizedTensor(gru->final_state, IntArrayFromInts(gru->state_dims),
-                            gru->state_scale, gru->state_zero_point);
 }
 
 // Largest difference allowed between an int8 output and the float output of
@@ -347,10 +333,10 @@ void TestInt8GruSettings(int activation, int recurrent_activation,
                          int batch_size = 2) {
   const GruOptions options =
       MakeOptions(activation, recurrent_activation, reset_after);
-  float golden_final_state[4];
+  float golden_last_output[4];
   for (int b = 0; b < batch_size; ++b) {
     for (int u = 0; u < 2; ++u) {
-      golden_final_state[b * 2 + u] = golden_sequence[(b * 3 + 2) * 2 + u];
+      golden_last_output[b * 2 + u] = golden_sequence[(b * 3 + 2) * 2 + u];
     }
   }
 
@@ -359,13 +345,11 @@ void TestInt8GruSettings(int activation, int recurrent_activation,
   MakeInt8Gru(golden_sequence, sequence_dims, &gru, batch_size);
   ASSERT_EQ(kTfLiteOk, RunGruTensors(options.data, kOptionsSize, gru.tensors));
   ExpectInt8Near(gru, golden_sequence, gru.output, batch_size * 3 * 2);
-  ExpectInt8Near(gru, golden_final_state, gru.final_state, batch_size * 2);
 
   int last_output_dims[] = {2, batch_size, 2};
   MakeInt8Gru(golden_sequence, last_output_dims, &gru, batch_size);
   ASSERT_EQ(kTfLiteOk, RunGruTensors(options.data, kOptionsSize, gru.tensors));
-  ExpectInt8Near(gru, golden_final_state, gru.output, batch_size * 2);
-  ExpectInt8Near(gru, golden_final_state, gru.final_state, batch_size * 2);
+  ExpectInt8Near(gru, golden_last_output, gru.output, batch_size * 2);
 }
 
 // Runs the int8 test layer with the Keras defaults, after change has modified
@@ -386,32 +370,22 @@ TfLiteStatus RunChangedInt8Gru(Change change, bool reset_after = true) {
 
 TEST(GruTest, ReturnSequencesFloat) {
   float output_data[12];
-  float final_state_data[4];
-  ASSERT_EQ(kTfLiteOk,
-            tflite::testing::RunDefaultGru(tflite::testing::kSequenceDims,
-                                           output_data, final_state_data));
+  ASSERT_EQ(kTfLiteOk, tflite::testing::RunDefaultGru(
+                           tflite::testing::kSequenceDims, output_data));
 
   for (int i = 0; i < 12; ++i) {
     EXPECT_NEAR(tflite::testing::kGoldenSequence[i], output_data[i],
-                tflite::testing::kTolerance);
-  }
-  for (int i = 0; i < 4; ++i) {
-    EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], final_state_data[i],
                 tflite::testing::kTolerance);
   }
 }
 
 TEST(GruTest, LastOutputFloat) {
   float output_data[4];
-  float final_state_data[4];
-  ASSERT_EQ(kTfLiteOk,
-            tflite::testing::RunDefaultGru(tflite::testing::kStateDims,
-                                           output_data, final_state_data));
+  ASSERT_EQ(kTfLiteOk, tflite::testing::RunDefaultGru(
+                           tflite::testing::kStateDims, output_data));
 
   for (int i = 0; i < 4; ++i) {
-    EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], output_data[i],
-                tflite::testing::kTolerance);
-    EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], final_state_data[i],
+    EXPECT_NEAR(tflite::testing::kGoldenLastOutput[i], output_data[i],
                 tflite::testing::kTolerance);
   }
 }
@@ -423,17 +397,12 @@ TEST(GruTest, LastOutputFloat) {
 TEST(GruTest, BatchSizeOneFloat) {
   int sequence_dims[] = {3, 1, 3, 2};
   float output_data[6];
-  float final_state_data[2];
   ASSERT_EQ(kTfLiteOk,
             tflite::testing::RunDefaultGru(sequence_dims, output_data,
-                                           final_state_data, /*batch_size=*/1));
+                                           /*batch_size=*/1));
 
   for (int i = 0; i < 6; ++i) {
     EXPECT_NEAR(tflite::testing::kGoldenSequence[i], output_data[i],
-                tflite::testing::kTolerance);
-  }
-  for (int i = 0; i < 2; ++i) {
-    EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], final_state_data[i],
                 tflite::testing::kTolerance);
   }
 }
@@ -494,10 +463,9 @@ TEST(GruTest, UnsupportedTypesFail) {
 // points, so a model that does not follow them would give wrong results if it
 // was not rejected.
 TEST(GruTest, UnsupportedQuantizationFails) {
-  // The outputs must have the same quantization as the initial state.
+  // The output must have the same quantization as the initial state.
   for (const int i :
-       {tflite::testing::kInitialStateIndex, tflite::testing::kOutputIndex,
-        tflite::testing::kFinalStateIndex}) {
+       {tflite::testing::kInitialStateIndex, tflite::testing::kOutputIndex}) {
     EXPECT_EQ(kTfLiteError,
               tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
                 tensors[i].params.scale *= 1.01f;
@@ -578,9 +546,8 @@ TEST(GruTest, PerChannelQuantizationFails) {
 TEST(GruTest, UnknownTimeDimensionFails) {
   int output_dims[] = {3, 2, 1, 2};
   float output_data[4];
-  float final_state_data[4];
-  EXPECT_EQ(kTfLiteError, tflite::testing::RunDefaultGru(
-                              output_dims, output_data, final_state_data));
+  EXPECT_EQ(kTfLiteError,
+            tflite::testing::RunDefaultGru(output_dims, output_data));
 }
 
 TEST(GruTest, ResetBeforeFloat) {
@@ -604,22 +571,21 @@ TEST(GruTest, ReluLinearActivationsFloat) {
 // Each activation is checked with the other one supported.
 TEST(GruTest, UnsupportedActivationFails) {
   float output_data[4];
-  float final_state_data[4];
   const tflite::testing::GruOptions bad_activation =
       tflite::testing::MakeOptions(kTfLiteActRelu6, kTfLiteActSigmoid,
                                    /*reset_after=*/true);
   EXPECT_EQ(kTfLiteError,
-            tflite::testing::RunGru(
-                bad_activation.data, tflite::testing::kOptionsSize,
-                tflite::testing::kStateDims, output_data, final_state_data));
+            tflite::testing::RunGru(bad_activation.data,
+                                    tflite::testing::kOptionsSize,
+                                    tflite::testing::kStateDims, output_data));
 
   const tflite::testing::GruOptions bad_recurrent_activation =
       tflite::testing::MakeOptions(kTfLiteActTanh, kTfLiteActRelu6,
                                    /*reset_after=*/true);
   EXPECT_EQ(kTfLiteError,
-            tflite::testing::RunGru(
-                bad_recurrent_activation.data, tflite::testing::kOptionsSize,
-                tflite::testing::kStateDims, output_data, final_state_data));
+            tflite::testing::RunGru(bad_recurrent_activation.data,
+                                    tflite::testing::kOptionsSize,
+                                    tflite::testing::kStateDims, output_data));
 }
 
 // Models converted before the operation had these options store an empty
@@ -627,14 +593,39 @@ TEST(GruTest, UnsupportedActivationFails) {
 TEST(GruTest, MissingOptionsFails) {
   const char empty_map[] = {0x00, 0x00, 0x01, 0x00, 0x00, 0x24, 0x01};
   float output_data[4];
-  float final_state_data[4];
   EXPECT_EQ(kTfLiteError,
             tflite::testing::RunGru(empty_map, sizeof(empty_map),
-                                    tflite::testing::kStateDims, output_data,
-                                    final_state_data));
+                                    tflite::testing::kStateDims, output_data));
   EXPECT_EQ(kTfLiteError,
             tflite::testing::RunGru(nullptr, 0, tflite::testing::kStateDims,
-                                    output_data, final_state_data));
+                                    output_data));
+}
+
+// The operation once had the final hidden state as a second output. The kernel
+// no longer writes it, so a model converted then has to be rejected: it would
+// otherwise run with a final state that is never set. The layer below is one
+// that is accepted without the second output.
+TEST(GruTest, SecondOutputFails) {
+  const tflite::testing::GruOptions options = tflite::testing::MakeOptions(
+      kTfLiteActTanh, kTfLiteActSigmoid, /*reset_after=*/true);
+  tflite::testing::Int8Gru gru;
+  tflite::testing::MakeInt8Gru(tflite::testing::kGoldenSequence,
+                               tflite::testing::kSequenceDims, &gru);
+  TfLiteTensor tensors[tflite::testing::kTensorsSize + 1];
+  std::copy(gru.tensors, gru.tensors + tflite::testing::kTensorsSize, tensors);
+  // The final state had the type, shape and quantization of the initial state.
+  int8_t final_state[4];
+  tensors[tflite::testing::kTensorsSize] =
+      tflite::testing::CreateQuantizedTensor(
+          final_state, tflite::testing::IntArrayFromInts(gru.state_dims),
+          gru.state_scale, gru.state_zero_point);
+
+  EXPECT_EQ(kTfLiteOk, tflite::testing::RunGruTensors(
+                           options.data, tflite::testing::kOptionsSize, tensors,
+                           /*outputs_size=*/1));
+  EXPECT_EQ(kTfLiteError, tflite::testing::RunGruTensors(
+                              options.data, tflite::testing::kOptionsSize,
+                              tensors, /*outputs_size=*/2));
 }
 
 TF_LITE_MICRO_TESTS_MAIN

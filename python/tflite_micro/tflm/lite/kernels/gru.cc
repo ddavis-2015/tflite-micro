@@ -31,10 +31,12 @@ limitations under the License.
 //   3 recurrent kernel: (units, 3 * units), Keras layout
 //   4 input bias:       (3 * units)
 //   5 recurrent bias:   (3 * units), not used when reset_after is false
-// Outputs:
+// Output:
 //   0 output:           (batch_size, time_steps, units) when the layer returns
 //                       sequences, else (batch_size, units)
-//   1 final state:      (batch_size, units)
+// The final hidden state is not a separate output, because it is the last time
+// step of the output, or all of it. Models converted when it was one have two
+// outputs and are rejected: they must be converted again.
 //
 // Custom options, a flexbuffer map made by the TFLite converter from the
 // attributes that CustomGRU gives the operation:
@@ -43,12 +45,12 @@ limitations under the License.
 //   reset_after:          bool
 // The activations can be linear (kTfLiteActNone), relu, tanh or sigmoid.
 //
-// return_sequences is taken from the rank of output 0.
+// return_sequences is taken from the rank of the output.
 //
 // Types: either every tensor is float32, or they are int8 with int32 biases. An
 // int8 layer must have the quantization that gru_helper.h describes:
 //   - one scale and zero point per tensor; there is no per-channel quantization
-//   - initial state, output and final state: all the same scale and zero point
+//   - initial state and output: the same scale and zero point
 //   - kernel and recurrent kernel: zero point 0
 //   - input bias: scale input scale * kernel scale, zero point 0
 //   - recurrent bias: scale state scale * recurrent kernel scale, zero point 0.
@@ -92,8 +94,7 @@ constexpr int kRecurrentBiasTensor = 5;
 constexpr int kNumInputs = 6;
 
 constexpr int kOutputTensor = 0;
-constexpr int kFinalStateTensor = 1;
-constexpr int kNumOutputs = 2;
+constexpr int kNumOutputs = 1;
 
 struct OpData {
   micro::GruParams params = {};
@@ -102,7 +103,7 @@ struct OpData {
   // GruSequence() scratch buffers, sized in Prepare(). Only the one for the
   // type of the layer is used.
   std::vector<float> scratch;
-  std::vector<int16_t> int8_scratch;
+  std::vector<int32_t> int8_scratch;
 };
 
 // Resizes tensor to the given dimensions. The context takes ownership of the
@@ -195,7 +196,7 @@ bool IsBiasQuantization(const TfLiteQuantizationParams& bias,
 // give wrong results. params must be set already.
 TfLiteStatus SetInt8Params(TfLiteOpaqueContext* context,
                            const TfLiteOpaqueTensor* const* inputs,
-                           const TfLiteOpaqueTensor* const* outputs,
+                           const TfLiteOpaqueTensor* output,
                            const micro::GruParams& params,
                            micro::GruInt8Params* int8_params) {
   TfLiteQuantizationParams input_params[kNumInputs];
@@ -214,19 +215,16 @@ TfLiteStatus SetInt8Params(TfLiteOpaqueContext* context,
   const TfLiteQuantizationParams& recurrent_kernel =
       input_params[kRecurrentKernelTensor];
 
-  // The hidden state of one time step is copied to the outputs, and is the
-  // input of the next time step, without being rescaled.
-  for (int i = 0; i < kNumOutputs; ++i) {
-    const TfLiteQuantizationParams output =
-        TfLiteOpaqueTensorGetQuantizationParams(outputs[i]);
-    if (!IsPerTensorQuantized(outputs[i]) || output.scale != state.scale ||
-        output.zero_point != state.zero_point) {
-      TF_LITE_OPAQUE_KERNEL_LOG(context,
-                                "tflm.gru output %d must have the same "
-                                "quantization as the initial state",
-                                i);
-      return kTfLiteError;
-    }
+  // The hidden state of one time step is copied to the output, and is the input
+  // of the next time step, without being rescaled.
+  const TfLiteQuantizationParams output_params =
+      TfLiteOpaqueTensorGetQuantizationParams(output);
+  if (!IsPerTensorQuantized(output) || output_params.scale != state.scale ||
+      output_params.zero_point != state.zero_point) {
+    TF_LITE_OPAQUE_KERNEL_LOG(context,
+                              "tflm.gru output must have the same "
+                              "quantization as the initial state");
+    return kTfLiteError;
   }
   if (kernel.zero_point != 0 || recurrent_kernel.zero_point != 0) {
     TF_LITE_OPAQUE_KERNEL_LOG(context,
@@ -286,11 +284,9 @@ TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
     inputs[i] = TfLiteOpaqueNodeGetInput(context, node, i);
     TF_LITE_OPAQUE_ENSURE(context, inputs[i] != nullptr);
   }
-  TfLiteOpaqueTensor* outputs[kNumOutputs];
-  for (int i = 0; i < kNumOutputs; ++i) {
-    outputs[i] = TfLiteOpaqueNodeGetOutput(context, node, i);
-    TF_LITE_OPAQUE_ENSURE(context, outputs[i] != nullptr);
-  }
+  TfLiteOpaqueTensor* output =
+      TfLiteOpaqueNodeGetOutput(context, node, kOutputTensor);
+  TF_LITE_OPAQUE_ENSURE(context, output != nullptr);
 
   // The type of the input is that of every tensor, except for int32 biases in
   // an int8 layer. A mix, such as float32 with int8 weights, is not supported.
@@ -302,9 +298,7 @@ TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
     TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorType(inputs[i]),
                              is_bias ? bias_type : type);
   }
-  for (int i = 0; i < kNumOutputs; ++i) {
-    TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorType(outputs[i]), type);
-  }
+  TF_LITE_OPAQUE_ENSURE_EQ(context, TfLiteOpaqueTensorType(output), type);
 
   auto* data = static_cast<OpData*>(TfLiteOpaqueNodeGetUserData(node));
   TF_LITE_OPAQUE_ENSURE(context, data != nullptr);
@@ -345,8 +339,8 @@ TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
                              3 * units);
   }
 
-  // The layer returns the whole sequence when output 0 has a time dimension.
-  const int output_num_dims = TfLiteOpaqueTensorNumDims(outputs[kOutputTensor]);
+  // The layer returns the whole sequence when the output has a time dimension.
+  const int output_num_dims = TfLiteOpaqueTensorNumDims(output);
   TF_LITE_OPAQUE_ENSURE(context, output_num_dims == 2 || output_num_dims == 3);
   const bool return_sequences = output_num_dims == 3;
 
@@ -359,29 +353,25 @@ TfLiteStatus Prepare(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
 
   if (type == kTfLiteInt8) {
     TF_LITE_ENSURE_STATUS(
-        SetInt8Params(context, inputs, outputs, params, &data->int8_params));
-    // The size in bytes can be odd, so round it up.
-    data->int8_scratch.resize(
-        (micro::GruSequenceInt8ScratchBufferSize(params) + 1) /
-        sizeof(int16_t));
+        SetInt8Params(context, inputs, output, params, &data->int8_params));
+    // The size in bytes may not be a multiple of the vector's type, so round it
+    // up.
+    data->int8_scratch.resize((micro::GruSequenceInt8ScratchBufferSize(params) +
+                               sizeof(int32_t) - 1) /
+                              sizeof(int32_t));
   } else {
     data->scratch.resize(micro::GruSequenceScratchBufferSize(params) /
                          sizeof(float));
   }
 
-  // Set the output shapes; the converter can leave the time dimension of
-  // output 0 unknown.
+  // Set the output shape; the converter can leave its time dimension unknown.
   const int sequence_dims[] = {batch_size, time_steps, units};
   const int state_dims[] = {batch_size, units};
   if (return_sequences) {
-    TF_LITE_ENSURE_STATUS(
-        ResizeTensor(context, outputs[kOutputTensor], 3, sequence_dims));
+    TF_LITE_ENSURE_STATUS(ResizeTensor(context, output, 3, sequence_dims));
   } else {
-    TF_LITE_ENSURE_STATUS(
-        ResizeTensor(context, outputs[kOutputTensor], 2, state_dims));
+    TF_LITE_ENSURE_STATUS(ResizeTensor(context, output, 2, state_dims));
   }
-  TF_LITE_ENSURE_STATUS(
-      ResizeTensor(context, outputs[kFinalStateTensor], 2, state_dims));
   return kTfLiteOk;
 }
 
@@ -417,7 +407,6 @@ TfLiteStatus Eval(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
         GetInputData<int32_t>(context, node, kInputBiasTensor),
         GetInputData<int32_t>(context, node, kRecurrentBiasTensor),
         GetOutputData<int8_t>(context, node, kOutputTensor),
-        GetOutputData<int8_t>(context, node, kFinalStateTensor),
         data->int8_scratch.data());
   } else {
     micro::GruSequence(
@@ -428,7 +417,6 @@ TfLiteStatus Eval(TfLiteOpaqueContext* context, TfLiteOpaqueNode* node) {
         GetInputData<float>(context, node, kInputBiasTensor),
         GetInputData<float>(context, node, kRecurrentBiasTensor),
         GetOutputData<float>(context, node, kOutputTensor),
-        GetOutputData<float>(context, node, kFinalStateTensor),
         data->scratch.data());
   }
   return kTfLiteOk;

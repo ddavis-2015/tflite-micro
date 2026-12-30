@@ -162,11 +162,16 @@ void GruStep(const GruParams& params, const float* input_projection,
 // The int8 version of GruStep(). The input projection is in two int16 parts:
 // gate_projection: for the update and reset gates, (batch_size, 2 * U).
 // candidate_projection: for the candidate hidden state, (batch_size, U).
+// recurrent_multipliers and recurrent_shifts: the multiplier of each row of
+//   recurrent_weights, (3 * U) each: int8_params.gate_recurrent for the first
+//   2 * U and int8_params.candidate_recurrent for the last U. Ignored when
+//   reset_after is false.
 // scratch: GruStepInt8ScratchBufferSize() bytes, int16 aligned.
 void GruStep(const GruParams& params, const GruInt8Params& int8_params,
              const int16_t* gate_projection,
              const int16_t* candidate_projection, const int8_t* hidden_state_in,
              const int8_t* recurrent_weights, const int32_t* recurrent_bias,
+             const int32_t* recurrent_multipliers, const int* recurrent_shifts,
              int8_t* hidden_state_out, int16_t* scratch);
 
 // Runs the GRU over all time steps of input, starting from
@@ -174,25 +179,24 @@ void GruStep(const GruParams& params, const GruInt8Params& int8_params,
 // they are transposed into scratch for FullyConnected on every call.
 //
 // input_bias and recurrent_bias may be nullptr for no bias.
-// output: (batch_size, time_steps, U) when return_sequences is true, else
-//   (batch_size, U).
-// final_hidden_state: hidden state after the last time step, (batch_size, U).
-//   May be the same buffer as initial_hidden_state.
+// output: (batch_size, time_steps, U) when return_sequences is true. Else
+//   (batch_size, U), and it may be the same buffer as initial_hidden_state.
+//   Either way it includes the final hidden state, as the last time step or as
+//   the whole output, so there is no separate output for that.
 // scratch: GruSequenceScratchBufferSize() bytes, float aligned.
 void GruSequence(const GruParams& params, const float* input,
                  const float* initial_hidden_state, const float* kernel,
                  const float* recurrent_kernel, const float* input_bias,
-                 const float* recurrent_bias, float* output,
-                 float* final_hidden_state, float* scratch);
+                 const float* recurrent_bias, float* output, float* scratch);
 
-// The int8 version of GruSequence(). The biases may be nullptr and the buffers
-// shared as in the float version.
-// scratch: GruSequenceInt8ScratchBufferSize() bytes, int16 aligned.
+// The int8 version of GruSequence(). The biases may be nullptr, and the initial
+// hidden state and the output the same buffer, as in the float version.
+// scratch: GruSequenceInt8ScratchBufferSize() bytes, int32 aligned.
 void GruSequence(const GruParams& params, const GruInt8Params& int8_params,
                  const int8_t* input, const int8_t* initial_hidden_state,
                  const int8_t* kernel, const int8_t* recurrent_kernel,
                  const int32_t* input_bias, const int32_t* recurrent_bias,
-                 int8_t* output, int8_t* final_hidden_state, int16_t* scratch);
+                 int8_t* output, int32_t* scratch);
 
 }  // namespace micro
 }  // namespace tflite
