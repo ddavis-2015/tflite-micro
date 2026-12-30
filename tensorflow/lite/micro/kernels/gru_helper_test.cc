@@ -33,14 +33,14 @@ limitations under the License.
 // keras.layers.GRU, so these tests only check that such a call gives exactly
 // the same results as the equivalent one with zero biases or separate buffers.
 //
-// The int8 tests check the computed values too, because no kernel uses the int8
-// functions yet, so gru_test.cc cannot. The expected values come from the float
-// GruSequence(), which gru_test.cc does check against keras.layers.GRU: the
-// test data is quantized, and each time step of the int8 GruSequence() is
-// compared with the float one starting from the same int8 state (see
-// TestInt8()). The rest of the int8 tests check what that comparison cannot:
-// values outside the range of the int16 formats, bad quantization, null biases
-// and shared buffers.
+// The int8 tests check the computed values too, more closely than gru_test.cc
+// can: it compares whole int8 sequences with keras.layers.GRU, so its limit has
+// to allow for the errors that add up from one time step to the next. Here the
+// expected values come from the float GruSequence(): the test data is
+// quantized, and each time step of the int8 GruSequence() is compared with the
+// float one starting from the same int8 state (see TestInt8()). The rest of the
+// int8 tests check what that comparison cannot: values outside the range of the
+// int16 formats, bad quantization, null biases and shared buffers.
 //
 // Names of the form TestX() are the bodies of the tests, which are run by the
 // TEST()s at the end of the file for the different modes of the layer.

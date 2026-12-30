@@ -6,9 +6,12 @@
 #
 #   bazel run //python/tflite_micro/tflm/ops:gru_notebook_requirements.update
 #
-# ai-edge-litert must be the version of third_party/litert_c_headers.
+# ai-edge-litert must be the version of third_party/litert_c_headers, and the one
+# that litert-quantizer requires. Each litert-quantizer version works with only
+# one ai-edge-litert version, so change the two together.
 
 ai-edge-litert==2.5.0
 keras
+litert-quantizer==0.13.0
 numpy
 tensorflow==2.20.0

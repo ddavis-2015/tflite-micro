@@ -10,8 +10,10 @@ package(
 tflm_py_binary(
     name = "gru-notebook",
     srcs = [
+        "build_test_models.py",
         "gru.py",
         "gru-notebook.py",
+        "gru_quant_test.py",
     ],
     # The "tflm.gru" LiteRT kernel plugin, loaded by gru.py when it is imported.
     data = ["//python/tflite_micro/tflm/lite/kernels:libtflm_ops_plugin.so"],
@@ -20,8 +22,11 @@ tflm_py_binary(
     tags = tflm_oss_manual_tags(),
     deps = [
         "//python/tflite_micro:runtime",
+        "//tensorflow/lite/micro/python:schema_py",
+        "//tensorflow/lite/micro/tools:model_editor",
         "@gru_notebook_pip_deps//ai_edge_litert",
         "@gru_notebook_pip_deps//keras",
+        "@gru_notebook_pip_deps//litert_quantizer",
         "@gru_notebook_pip_deps//numpy",
         "@gru_notebook_pip_deps//tensorflow",
     ],

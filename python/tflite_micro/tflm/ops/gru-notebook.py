@@ -5,11 +5,20 @@
 # shared by the sections below.
 # ==============================================================================
 
+import sys
+
 import keras
 import numpy as np
 import tensorflow as tf
 from ai_edge_litert.interpreter import InterpreterWithCustomOps
+from litert_quantizer.calibrator import CalibrationInterpreter, CalibrationMode
+from litert_quantizer.quantizer import Quantizer
+from litert_quantizer.utils.qsv_utils import min_max_update
 from tflite_micro.python.tflite_micro import runtime as tflm_runtime
+from tflite_micro.python.tflite_micro.tflm.ops import (
+  build_test_models,
+  gru_quant_test,
+)
 from tflite_micro.python.tflite_micro.tflm.ops.gru import (
   TFLM_OPS_REGISTERER as GRU_REGISTRATION,
   CustomGRU,
@@ -58,14 +67,99 @@ LEARNING_RATE = 0.001
 CUSTOM_GRU_MODEL_FILE = "/tmp/custom_gru_model.keras"
 KERAS_GRU_MODEL_FILE = "/tmp/keras_gru_model.keras"
 
-# Fixed files in /tmp that the converted TFLite models are saved to
-# (Section 10), one per model and conversion, named after the variable that
-# holds the converted model (custom_gru_tflite is saved to custom_gru.tflite,
-# and so on). The Analyzer runs (Sections 11 to 14) analyze these files.
-CUSTOM_GRU_TFLITE_FILE = "/tmp/custom_gru.tflite"
+# Fixed files in /tmp that the converted TFLite models are saved to (Section
+# 10), one per model and conversion, named after the variable that holds the
+# converted model (custom_gru_concrete_tflite is saved to
+# custom_gru_concrete.tflite, and so on). The Analyzer runs (Sections 11 to 14)
+# analyze these files.
+CUSTOM_GRU_CONCRETE_TFLITE_FILE = "/tmp/custom_gru_concrete.tflite"
 CUSTOM_GRU_KERAS_TFLITE_FILE = "/tmp/custom_gru_keras.tflite"
-KERAS_GRU_TFLITE_FILE = "/tmp/keras_gru.tflite"
+KERAS_GRU_CONCRETE_TFLITE_FILE = "/tmp/keras_gru_concrete.tflite"
 KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
+
+# Fixed files in /tmp that the int8 versions of the four converted models are
+# saved to (Sections 25 and 26), also named after the variables that hold them.
+CUSTOM_GRU_CONCRETE_INT8_TFLITE_FILE = "/tmp/custom_gru_concrete_int8.tflite"
+CUSTOM_GRU_KERAS_INT8_TFLITE_FILE = "/tmp/custom_gru_keras_int8.tflite"
+KERAS_GRU_CONCRETE_INT8_TFLITE_FILE = "/tmp/keras_gru_concrete_int8.tflite"
+KERAS_GRU_KERAS_INT8_TFLITE_FILE = "/tmp/keras_gru_keras_int8.tflite"
+
+# Number of training samples used to find the range of values that the int8
+# scales of the quantized models must cover (Sections 25 and 26).
+NUM_CALIBRATION_SAMPLES = 256
+
+# How the LiteRT quantizer turns a float32 operation into an int8 one, as an
+# "op_config" of its recipe format: activations are int8 with a scale and zero
+# point, weights are int8 with a scale only, and there is one of each for a
+# whole tensor. Both are fixed in the model, so the operation computes with
+# integers only.
+INT8_OP_CONFIG = {
+  "activation_tensor_config": {
+    "num_bits": 8,
+    "symmetric": False,
+    "granularity": "TENSORWISE",
+    "dtype": "INT",
+  },
+  "weight_tensor_config": {
+    "num_bits": 8,
+    "symmetric": True,
+    "granularity": "TENSORWISE",
+    "dtype": "INT",
+  },
+  "compute_precision": "INTEGER",
+  "explicit_dequantize": False,
+}
+
+# The LiteRT quantizer's recipe for the keras.layers.GRU models (Section 25).
+#
+# Each converted keras.layers.GRU layer is a WHILE operation, whose loop body
+# computes one time step. The quantizer does not know WHILE, so it leaves the
+# operation's inputs and outputs float32: the hidden state, the input sequence
+# and the output sequence. The body's own inputs and outputs are the same
+# values, so they must stay float32 too, or the model would be invalid. The
+# recipe therefore quantizes only the operations inside the body that compute
+# the GRU, and the quantizer adds the conversions to and from float32 around
+# them. A recipe that quantizes everything, like the quantizer's own
+# static_wi8_ai8, does not work for these models.
+#
+# Each rule applies to the operations whose output tensor names match "regex".
+# "INPUT" and "OUTPUT" stand for the inputs and outputs of a graph: the model or
+# a loop body. If several rules match, the last one counts. Operations that no
+# rule matches stay float32.
+KERAS_GRU_INT8_RECIPE = [
+  # The GRU computation in the loop bodies.
+  {
+    "regex": "/while/gru_cell/",
+    "operation": "*",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": INT8_OP_CONFIG,
+  },
+  # The inputs and outputs of the loop bodies. The outputs match the rule above
+  # as well, because one of them is the hidden state that the GRU computes.
+  {
+    "regex": "while_body_arg",
+    "operation": "INPUT",
+    "algorithm_key": "no_quantize",
+  },
+  {
+    "regex": "while_body_arg",
+    "operation": "OUTPUT",
+    "algorithm_key": "no_quantize",
+  },
+  # The input and output of the model.
+  {
+    "regex": "^serving_default_",
+    "operation": "INPUT",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": INT8_OP_CONFIG,
+  },
+  {
+    "regex": "^StatefulPartitionedCall",
+    "operation": "OUTPUT",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": INT8_OP_CONFIG,
+  },
+]
 
 # Passed as fused= to the CustomGRU layers of the example model (Section 4),
 # the only place it is read. When True, the part of each CustomGRU layer that
@@ -78,6 +172,7 @@ KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
 # importing gru.py loads, and the TFLM runs (Sections 19 and 21) from TFLM's
 # own GRU kernel (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python
 # interpreter registers.
+# FUSED must be True for Section 26, which quantizes "tflm.gru" operations.
 FUSED = True
 
 # Parameters given to every GRU layer of the example models. These are the
@@ -126,14 +221,19 @@ KERAS_BATCH_SIZE = (
 #     both ways and saves both converted models to files (Section 10).
 #   - run_in_batches(): runs the samples of a data set in batches of a
 #     model's fixed batch size, for run_with_litert() and run_with_tflm().
+#   - quantize_to_int8() and dequantize_from_int8(): convert the inputs and
+#     outputs of int8 models, for run_with_litert() and run_with_tflm().
 #   - run_with_litert(): runs a converted model with the LiteRT interpreter
-#     (Sections 15 to 18).
+#     (Sections 15 to 18 and 27).
 #   - run_with_tflm(): runs a converted model with the TFLM interpreter
-#     (Sections 19 to 22).
+#     (Sections 19 to 22 and 28).
+#   - quantize_with_litert_quantizer(): quantizes a converted model to int8 with
+#     the LiteRT quantizer (Section 25).
+#   - save_tflite_model(): saves a converted model to a file.
 #   - print_interpreter_comparison_header() and
 #     print_interpreter_comparison(): print the column headings and one row
 #     of a table of the differences between an interpreter's outputs and
-#     Keras predictions (Sections 15 to 22).
+#     Keras predictions (Sections 15 to 22, 27 and 28).
 # The helpers read only the Section 1 globals; anything created by a later
 # section (the random number generator, the data sets) is passed to them as
 # an argument.
@@ -361,10 +461,21 @@ def save_and_convert(model, model_file, tflite_file, keras_tflite_file):
     (tflite_model, tflite_file),
     (keras_tflite_model, keras_tflite_file),
   ):
-    with open(converted_file, "wb") as f:
-      f.write(converted_model)
-    print(f"{model.name}: saved converted model to {converted_file}")
+    save_tflite_model(model.name, converted_model, converted_file)
   return tflite_model, keras_tflite_model
+
+
+def save_tflite_model(name, tflite_model, tflite_file):
+  """Saves a TFLite flatbuffer to a file and prints where.
+
+  Args:
+    name: the name to print for the model.
+    tflite_model: the TFLite flatbuffer, as bytes.
+    tflite_file: the file to save it to.
+  """
+  with open(tflite_file, "wb") as f:
+    f.write(tflite_model)
+  print(f"{name}: saved converted model to {tflite_file}")
 
 
 def run_in_batches(run_batch, batch_size, inputs):
@@ -394,6 +505,17 @@ def run_in_batches(run_batch, batch_size, inputs):
   return np.concatenate(outputs)
 
 
+def quantize_to_int8(values, scale, zero_point):
+  """Returns float32 values as int8, with the given scale and zero point."""
+  quantized = np.round(values / scale) + zero_point
+  return np.clip(quantized, -128, 127).astype(np.int8)
+
+
+def dequantize_from_int8(values, scale, zero_point):
+  """Returns int8 values, with the given scale and zero point, as float32."""
+  return ((values.astype(np.float32) - zero_point) * scale).astype(np.float32)
+
+
 def run_with_litert(tflite_model, inputs):
   """Runs tflite_model on inputs with the LiteRT interpreter.
 
@@ -401,6 +523,10 @@ def run_with_litert(tflite_model, inputs):
   gru_notebook_requirements.in), created as InterpreterWithCustomOps with the
   GRU_REGISTRATION function of the kernel plugin library that importing gru.py
   loads, so it can also run models with "tflm.gru" custom operations.
+
+  The inputs and outputs of this function are always float32. If the model's
+  input or output is int8, they are converted with the scale and zero point that
+  the interpreter reports for it.
 
   Args:
     tflite_model: a TFLite flatbuffer, as bytes.
@@ -414,18 +540,22 @@ def run_with_litert(tflite_model, inputs):
   )
   interpreter.allocate_tensors()
   input_details = interpreter.get_input_details()[0]
-  input_index = input_details["index"]
-  output_index = interpreter.get_output_details()[0]["index"]
+  output_details = interpreter.get_output_details()[0]
 
   def run_batch(batch):
-    interpreter.set_tensor(input_index, batch)
+    if input_details["dtype"] == np.int8:
+      batch = quantize_to_int8(batch, *input_details["quantization"])
+    interpreter.set_tensor(input_details["index"], batch)
     interpreter.invoke()
-    return interpreter.get_tensor(output_index)
+    outputs = interpreter.get_tensor(output_details["index"])
+    if output_details["dtype"] == np.int8:
+      outputs = dequantize_from_int8(outputs, *output_details["quantization"])
+    return outputs
 
   return run_in_batches(run_batch, input_details["shape"][0], inputs)
 
 
-def run_with_tflm(tflite_model, inputs):
+def run_with_tflm(tflite_model_name, tflite_model, inputs):
   """Runs tflite_model on inputs with the TFLM interpreter.
 
   The interpreter is TFLM's Python interpreter (python/tflite_micro/
@@ -433,7 +563,19 @@ def run_with_tflm(tflite_model, inputs):
   run models with "tflm.gru" custom operations. Its tensor arena has the
   runtime's default size, 10 times the model size.
 
+  The inputs and outputs of this function are always float32. If the model's
+  input or output is int8, they are converted with the scale and zero point that
+  the interpreter reports for it.
+
+  After the run, prints how much of the arena the interpreter used to stderr,
+  after a line with the model's name. "Tail" is the memory that is in use for as
+  long as the interpreter exists, such as the kernels' data, and "head" is the
+  memory for tensors and scratch buffers that is reused from one operation to
+  the next. The sizes are those of this 64-bit build, whose pointers are larger
+  than a microcontroller's, and include the memory for recording them.
+
   Args:
+    tflite_model_name: the name to print for the model.
     tflite_model: a TFLite flatbuffer, as bytes.
     inputs: the samples to run, as for run_in_batches().
 
@@ -441,15 +583,73 @@ def run_with_tflm(tflite_model, inputs):
     The model's outputs for all samples, stacked into one numpy array.
   """
   interpreter = tflm_runtime.Interpreter.from_bytes(tflite_model)
+  input_details = interpreter.get_input_details(0)
+  output_details = interpreter.get_output_details(0)
+
+  def get_quantization(details):
+    parameters = details["quantization_parameters"]
+    return parameters["scales"][0], parameters["zero_points"][0]
 
   def run_batch(batch):
+    if input_details["dtype"] == np.int8:
+      batch = quantize_to_int8(batch, *get_quantization(input_details))
     interpreter.set_input(batch, 0)
     interpreter.invoke()
-    return interpreter.get_output(0)
+    outputs = interpreter.get_output(0)
+    if output_details["dtype"] == np.int8:
+      outputs = dequantize_from_int8(outputs, *get_quantization(output_details))
+    return outputs
 
-  return run_in_batches(
-    run_batch, interpreter.get_input_details(0)["shape"][0], inputs
+  outputs = run_in_batches(run_batch, input_details["shape"][0], inputs)
+  print(
+    f"TFLM arena use of {tflite_model_name}:",
+    file=sys.stderr,
+    flush=True,
   )
+  interpreter.print_allocations()
+  return outputs
+
+
+def quantize_with_litert_quantizer(tflite_model, recipe, calibration_inputs):
+  """Quantizes a converted float32 model to int8 with the LiteRT quantizer.
+
+  The quantizer is the litert-quantizer package. It first runs the float32 model
+  on calibration_inputs to find the smallest and largest value of every tensor,
+  which give the int8 scales and zero points.
+  Two of the settings for that are not the defaults:
+    - CALIBRATION_PROFILER_BASED: the default mode does not record the tensors
+      in the bodies of WHILE loops, which hold all of a GRU's computation. This
+      mode records them, for every time step.
+    - min_max_update: keeps the smallest and largest value over all samples. The
+      default is a moving average, which depends on the order of the samples
+      and mostly reflects the last few dozen.
+
+  Args:
+    tflite_model: a float32 TFLite flatbuffer, as bytes.
+    recipe: the quantizer's recipe, which says what to quantize and how.
+    calibration_inputs: the samples to run, as for run_in_batches().
+
+  Returns:
+    The quantized TFLite flatbuffer, as bytes.
+  """
+  calibrator = CalibrationInterpreter(
+    tflite_model,
+    mode=CalibrationMode.CALIBRATION_PROFILER_BASED,
+    qsv_update_func=min_max_update,
+    quantization_recipe=recipe,
+  )
+  run_model = calibrator.get_signature_runner()
+  ((input_name, input_details),) = run_model.get_input_details().items()
+
+  def run_batch(batch):
+    (outputs,) = run_model(**{input_name: batch}).values()
+    return outputs
+
+  run_in_batches(run_batch, input_details["shape"][0], calibration_inputs)
+  result = Quantizer(tflite_model, recipe).quantize(
+    calibrator.get_calibration_results(), enable_progress_report=False
+  )
+  return bytes(result.quantized_model)
 
 
 def format_comparison_row(
@@ -458,10 +658,10 @@ def format_comparison_row(
   """Formats one row of the interpreter comparison table as aligned columns.
 
   The text columns are left-aligned and the numeric columns right-aligned, in
-  widths that fit the names used in Sections 15 to 22.
+  widths that fit the names used in Sections 15 to 22, 27 and 28.
   """
   return (
-    f"{interpreter:<13}{model:<25}{input_data:<8}{predictions:<24}"
+    f"{interpreter:<13}{model:<32}{input_data:<8}{predictions:<24}"
     f"{outputs:>8}{max_diff:>14}{mean_diff:>14}"
   )
 
@@ -504,7 +704,7 @@ def print_interpreter_comparison(
     interpreter_name: name of the interpreter that ran the converted model,
       "LiteRT" or "TFLM".
     tflite_model_name: name of the converted model that the interpreter ran,
-      e.g. "custom_gru_tflite".
+      e.g. "custom_gru_concrete_tflite".
     input_data_name: name of the input data it ran on, e.g. "x_test".
     interpreter_outputs: the interpreter's outputs.
     predictions_name: name of the Keras predictions compared against, e.g.
@@ -546,7 +746,8 @@ def print_interpreter_comparison(
 # (Section 2): NUM_GRU_LAYERS stacked layers configured with
 # GRU_LAYER_PARAMS, plus fused=FUSED, with input shape (MODEL_BATCH_SIZE,
 # NUM_TIMESTEPS, NUM_INPUT_FEATURES). The two example models (Sections 4 and
-# 5) are the only models the script builds.
+# 5) are the only models the script trains; the small models of Section 23 are
+# only for testing the int8 kernels.
 # ==============================================================================
 
 custom_gru_model = build_gru_model(CustomGRU, "custom_gru_model", fused=FUSED)
@@ -697,31 +898,32 @@ for label, values in (
 # from that file and converts the loaded model to TFLite flatbuffers (float32,
 # builtin TFLite operations only, the models' fixed MODEL_BATCH_SIZE input
 # batch size) in two ways, with save_and_convert() (Section 2):
-#   - convert_to_tflite() traces the model as a tf.function and converts it
-#     with tf.lite.TFLiteConverter.from_concrete_functions(). Its results,
-#     custom_gru_tflite and keras_gru_tflite, are analyzed in Sections 11 and
-#     12, run with LiteRT in Sections 15 and 16 and run with TFLM in Sections
-#     19 and 20.
+#   - convert_to_tflite() traces the model as a tf.function and converts it with
+#     tf.lite.TFLiteConverter.from_concrete_functions(). Its results,
+#     custom_gru_concrete_tflite and keras_gru_concrete_tflite, are analyzed in
+#     Sections 11 and 12, run with LiteRT in Sections 15 and 16 and run with
+#     TFLM in Sections 19 and 20.
 #   - convert_keras_model_to_tflite() converts the model with the converter's
 #     Keras entry point, tf.lite.TFLiteConverter.from_keras_model(). Its
 #     results, custom_gru_keras_tflite and keras_gru_keras_tflite, are
 #     analyzed in Sections 13 and 14, run with LiteRT in Sections 17 and 18
 #     and run with TFLM in Sections 21 and 22.
 # Each converted model is also saved to its own fixed file in /tmp
-# (CUSTOM_GRU_TFLITE_FILE, CUSTOM_GRU_KERAS_TFLITE_FILE, KERAS_GRU_TFLITE_FILE,
-# KERAS_GRU_KERAS_TFLITE_FILE), which the Analyzer runs read.
+# (CUSTOM_GRU_CONCRETE_TFLITE_FILE, CUSTOM_GRU_KERAS_TFLITE_FILE,
+# KERAS_GRU_CONCRETE_TFLITE_FILE, KERAS_GRU_KERAS_TFLITE_FILE), which the
+# Analyzer runs read.
 # ==============================================================================
 
-custom_gru_tflite, custom_gru_keras_tflite = save_and_convert(
+custom_gru_concrete_tflite, custom_gru_keras_tflite = save_and_convert(
   custom_gru_model,
   CUSTOM_GRU_MODEL_FILE,
-  CUSTOM_GRU_TFLITE_FILE,
+  CUSTOM_GRU_CONCRETE_TFLITE_FILE,
   CUSTOM_GRU_KERAS_TFLITE_FILE,
 )
-keras_gru_tflite, keras_gru_keras_tflite = save_and_convert(
+keras_gru_concrete_tflite, keras_gru_keras_tflite = save_and_convert(
   keras_gru_model,
   KERAS_GRU_MODEL_FILE,
-  KERAS_GRU_TFLITE_FILE,
+  KERAS_GRU_CONCRETE_TFLITE_FILE,
   KERAS_GRU_KERAS_TFLITE_FILE,
 )
 
@@ -730,30 +932,33 @@ keras_gru_tflite, keras_gru_keras_tflite = save_and_convert(
 # Section 11: Analyze the converted CustomGRU model
 #
 # Prints the name of the file that the CustomGRU model converted with
-# from_concrete_functions(), custom_gru_tflite, was saved to
-# (CUSTOM_GRU_TFLITE_FILE, Section 10), then the structure of the model in
-# that file, with tf.lite.experimental.Analyzer: its subgraphs (the main graph
-# plus a condition and a body subgraph for each GRU layer's WHILE loop, or a
-# single subgraph when the layers are fused), the TFLite operations in each
+# from_concrete_functions(), custom_gru_concrete_tflite, was saved to
+# (CUSTOM_GRU_CONCRETE_TFLITE_FILE, Section 10), then the structure of the model
+# in that file, with tf.lite.experimental.Analyzer: its subgraphs (the main
+# graph plus a condition and a body subgraph for each GRU layer's WHILE loop, or
+# a single subgraph when the layers are fused), the TFLite operations in each
 # subgraph with their input and output tensors, and the model's tensor and
 # buffer sizes.
 # ==============================================================================
 
-print(f"Analyzing {CUSTOM_GRU_TFLITE_FILE}")
-tf.lite.experimental.Analyzer.analyze(model_path=CUSTOM_GRU_TFLITE_FILE)
+print(f"Analyzing {CUSTOM_GRU_CONCRETE_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(
+  model_path=CUSTOM_GRU_CONCRETE_TFLITE_FILE
+)
 
 
 # ==============================================================================
 # Section 12: Analyze the converted keras.layers.GRU model
 #
 # Prints the name of the file that the keras.layers.GRU model converted with
-# from_concrete_functions(), keras_gru_tflite, was saved to
-# (KERAS_GRU_TFLITE_FILE, Section 10), then the structure of the model in that
-# file, with tf.lite.experimental.Analyzer, in the same form as Section 11.
+# from_concrete_functions(), keras_gru_concrete_tflite, was saved to
+# (KERAS_GRU_CONCRETE_TFLITE_FILE, Section 10), then the structure of the model
+# in that file, with tf.lite.experimental.Analyzer, in the same form as Section
+# 11.
 # ==============================================================================
 
-print(f"Analyzing {KERAS_GRU_TFLITE_FILE}")
-tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_TFLITE_FILE)
+print(f"Analyzing {KERAS_GRU_CONCRETE_TFLITE_FILE}")
+tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_CONCRETE_TFLITE_FILE)
 
 
 # ==============================================================================
@@ -788,26 +993,28 @@ tf.lite.experimental.Analyzer.analyze(model_path=KERAS_GRU_KERAS_TFLITE_FILE)
 # Section 15: Run the CustomGRU model with the LiteRT interpreter
 #
 # Runs the CustomGRU model converted with from_concrete_functions(),
-# custom_gru_tflite (Section 10), on the test data x_test (Section 6) with
-# run_with_litert() (Section 2), and reports with print_interpreter_comparison()
-# (Section 2) the maximum and mean absolute difference between the LiteRT
-# outputs and the CustomGRU model's own Keras predictions for x_test,
-# custom_gru_predictions (Section 9). The column headings printed first, with
-# print_interpreter_comparison_header() (Section 2), head the table of the
-# LiteRT runs that Sections 16 to 18 add rows to.
+# custom_gru_concrete_tflite (Section 10), on the test data x_test (Section 6)
+# with run_with_litert() (Section 2), and reports with
+# print_interpreter_comparison() (Section 2) the maximum and mean absolute
+# difference between the LiteRT outputs and the CustomGRU model's own Keras
+# predictions for x_test, custom_gru_predictions (Section 9). The column
+# headings printed first, with print_interpreter_comparison_header() (Section
+# 2), head the table of the LiteRT runs that Sections 16 to 18 add rows to.
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with the kernel from
 # the plugin library loaded by gru.py (Section 1).
 # ==============================================================================
 
-custom_gru_litert_outputs = run_with_litert(custom_gru_tflite, x_test)
+custom_gru_concrete_litert_outputs = run_with_litert(
+  custom_gru_concrete_tflite, x_test
+)
 print_interpreter_comparison_header()
 print_interpreter_comparison(
   interpreter_name="LiteRT",
-  tflite_model_name="custom_gru_tflite",
+  tflite_model_name="custom_gru_concrete_tflite",
   input_data_name="x_test",
-  interpreter_outputs=custom_gru_litert_outputs,
+  interpreter_outputs=custom_gru_concrete_litert_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
@@ -817,19 +1024,21 @@ print_interpreter_comparison(
 # Section 16: Run the keras.layers.GRU model with the LiteRT interpreter
 #
 # Runs the keras.layers.GRU model converted with from_concrete_functions(),
-# keras_gru_tflite (Section 10), on the test data x_test with the LiteRT
-# interpreter, using the helpers from Section 2, and reports the maximum and
-# mean absolute difference between the LiteRT outputs and the
+# keras_gru_concrete_tflite (Section 10), on the test data x_test with the
+# LiteRT interpreter, using the helpers from Section 2, and reports the maximum
+# and mean absolute difference between the LiteRT outputs and the
 # keras.layers.GRU model's own Keras predictions for x_test,
 # keras_gru_predictions (Section 9).
 # ==============================================================================
 
-keras_gru_litert_outputs = run_with_litert(keras_gru_tflite, x_test)
+keras_gru_concrete_litert_outputs = run_with_litert(
+  keras_gru_concrete_tflite, x_test
+)
 print_interpreter_comparison(
   interpreter_name="LiteRT",
-  tflite_model_name="keras_gru_tflite",
+  tflite_model_name="keras_gru_concrete_tflite",
   input_data_name="x_test",
-  interpreter_outputs=keras_gru_litert_outputs,
+  interpreter_outputs=keras_gru_concrete_litert_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
@@ -887,26 +1096,28 @@ print_interpreter_comparison(
 # Section 19: Run the CustomGRU model with the TFLM interpreter
 #
 # Runs the CustomGRU model converted with from_concrete_functions(),
-# custom_gru_tflite (Section 10), on the test data x_test (Section 6) with
-# run_with_tflm() (Section 2), and reports with print_interpreter_comparison()
-# (Section 2) the maximum and mean absolute difference between the TFLM
-# outputs and the CustomGRU model's own Keras predictions for x_test,
-# custom_gru_predictions (Section 9). The column headings printed first, with
-# print_interpreter_comparison_header() (Section 2), head the table of the
-# TFLM runs that Sections 20 to 22 add rows to.
+# custom_gru_concrete_tflite (Section 10), on the test data x_test (Section 6)
+# with run_with_tflm() (Section 2), and reports with
+# print_interpreter_comparison() (Section 2) the maximum and mean absolute
+# difference between the TFLM outputs and the CustomGRU model's own Keras
+# predictions for x_test, custom_gru_predictions (Section 9). The column
+# headings printed first, with print_interpreter_comparison_header() (Section
+# 2), head the table of the TFLM runs that Sections 20 to 22 add rows to.
 #
 # When the CustomGRU model has fused layers (FUSED, Section 1), the converted
 # model contains "tflm.gru" custom operations, which run with TFLM's own GRU
 # kernel (tensorflow/lite/micro/kernels/gru.cc).
 # ==============================================================================
 
-custom_gru_tflm_outputs = run_with_tflm(custom_gru_tflite, x_test)
+custom_gru_concrete_tflm_outputs = run_with_tflm(
+  "custom_gru_concrete_tflite", custom_gru_concrete_tflite, x_test
+)
 print_interpreter_comparison_header()
 print_interpreter_comparison(
   interpreter_name="TFLM",
-  tflite_model_name="custom_gru_tflite",
+  tflite_model_name="custom_gru_concrete_tflite",
   input_data_name="x_test",
-  interpreter_outputs=custom_gru_tflm_outputs,
+  interpreter_outputs=custom_gru_concrete_tflm_outputs,
   predictions_name="custom_gru_predictions",
   predictions=custom_gru_predictions,
 )
@@ -916,18 +1127,20 @@ print_interpreter_comparison(
 # Section 20: Run the keras.layers.GRU model with the TFLM interpreter
 #
 # Runs the keras.layers.GRU model converted with from_concrete_functions(),
-# keras_gru_tflite (Section 10), on the test data x_test with the TFLM
+# keras_gru_concrete_tflite (Section 10), on the test data x_test with the TFLM
 # interpreter, using the helpers from Section 2, and reports the maximum and
 # mean absolute difference between the TFLM outputs and the keras.layers.GRU
 # model's own Keras predictions for x_test, keras_gru_predictions (Section 9).
 # ==============================================================================
 
-keras_gru_tflm_outputs = run_with_tflm(keras_gru_tflite, x_test)
+keras_gru_concrete_tflm_outputs = run_with_tflm(
+  "keras_gru_concrete_tflite", keras_gru_concrete_tflite, x_test
+)
 print_interpreter_comparison(
   interpreter_name="TFLM",
-  tflite_model_name="keras_gru_tflite",
+  tflite_model_name="keras_gru_concrete_tflite",
   input_data_name="x_test",
-  interpreter_outputs=keras_gru_tflm_outputs,
+  interpreter_outputs=keras_gru_concrete_tflm_outputs,
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
@@ -946,7 +1159,9 @@ print_interpreter_comparison(
 # Fused layers run with TFLM's own GRU kernel, as in Section 19.
 # ==============================================================================
 
-custom_gru_keras_tflm_outputs = run_with_tflm(custom_gru_keras_tflite, x_test)
+custom_gru_keras_tflm_outputs = run_with_tflm(
+  "custom_gru_keras_tflite", custom_gru_keras_tflite, x_test
+)
 print_interpreter_comparison(
   interpreter_name="TFLM",
   tflite_model_name="custom_gru_keras_tflite",
@@ -968,7 +1183,9 @@ print_interpreter_comparison(
 # keras_gru_predictions (Section 9).
 # ==============================================================================
 
-keras_gru_keras_tflm_outputs = run_with_tflm(keras_gru_keras_tflite, x_test)
+keras_gru_keras_tflm_outputs = run_with_tflm(
+  "keras_gru_keras_tflite", keras_gru_keras_tflite, x_test
+)
 print_interpreter_comparison(
   interpreter_name="TFLM",
   tflite_model_name="keras_gru_keras_tflite",
@@ -977,3 +1194,200 @@ print_interpreter_comparison(
   predictions_name="keras_gru_predictions",
   predictions=keras_gru_predictions,
 )
+
+
+# ==============================================================================
+# Section 23: Build the int8 test models
+#
+# Builds the models that Section 24 tests the int8 "tflm.gru" kernels with,
+# using build_test_models.py, next to this script. They are separate from the
+# example models of the sections above: small models with one fused CustomGRU
+# layer each and random, untrained weights, converted to float32 TFLite models
+# and then quantized to int8 by editing them with TFLM's model editor.
+#   - quantized_test_models: a valid model for every combination of
+#     activation, recurrent activation, reset_after and return_sequences, with
+#     sample inputs and the keras.layers.GRU outputs for them.
+#   - unsupported_test_models: models with a type, scale or zero point that
+#     the kernels do not support.
+# The build_test_models.py module docstring describes how and why the models
+# are built this way.
+# ==============================================================================
+
+quantized_test_models = build_test_models.build_quantized_models()
+unsupported_test_models = build_test_models.build_unsupported_models()
+print(
+  f"Built {len(quantized_test_models)} int8 test models and "
+  f"{len(unsupported_test_models)} unsupported int8 test models"
+)
+
+
+# ==============================================================================
+# Section 24: Test the int8 kernels with the LiteRT and TFLM interpreters
+#
+# Runs the Section 23 models with both interpreters, using gru_quant_test.py,
+# next to this script, and prints a table for each test:
+#   - test_quantized_models(): the LiteRT and TFLM outputs of every valid model
+#     must be exactly equal, and close to the keras.layers.GRU outputs.
+#   - test_unsupported_models(): both interpreters must refuse every
+#     unsupported model. The error messages printed here are expected.
+# A test that fails raises AssertionError, which stops the script.
+# ==============================================================================
+
+gru_quant_test.test_quantized_models(quantized_test_models)
+gru_quant_test.test_unsupported_models(unsupported_test_models)
+
+
+# ==============================================================================
+# Section 25: Quantize the keras.layers.GRU models with the LiteRT quantizer
+#
+# Makes an int8 version of both converted keras.layers.GRU models,
+# keras_gru_concrete_tflite and keras_gru_keras_tflite (Section 10), with
+# quantize_with_litert_quantizer() (Section 2), and saves each to its own file
+# in /tmp (KERAS_GRU_CONCRETE_INT8_TFLITE_FILE,
+# KERAS_GRU_KERAS_INT8_TFLITE_FILE).
+#
+# The TFLite converter could quantize a model while converting it, but not one
+# with WHILE loops, which these models have: it crashes when it runs the model
+# to find the ranges of its values. The LiteRT quantizer works on the converted
+# float32 model instead, with a recipe for models with such loops,
+# KERAS_GRU_INT8_RECIPE (Section 1).
+#
+# The GRU computation, and the input and output of the model, are int8. The
+# hidden state and the sequences that pass between the layers are float32, and
+# are converted at every time step. The Section 26 models are int8 throughout,
+# so the sizes and speeds of the two are not directly comparable.
+#
+# The scales are chosen from the first NUM_CALIBRATION_SAMPLES training samples,
+# here and in Section 26. The test data is not used for it, so that the
+# comparisons of Sections 27 and 28 include any values outside those ranges.
+# ==============================================================================
+
+x_calibration = x_train[:NUM_CALIBRATION_SAMPLES]
+
+keras_gru_concrete_int8_tflite = quantize_with_litert_quantizer(
+  keras_gru_concrete_tflite, KERAS_GRU_INT8_RECIPE, x_calibration
+)
+save_tflite_model(
+  "keras_gru_concrete_int8_tflite",
+  keras_gru_concrete_int8_tflite,
+  KERAS_GRU_CONCRETE_INT8_TFLITE_FILE,
+)
+keras_gru_keras_int8_tflite = quantize_with_litert_quantizer(
+  keras_gru_keras_tflite, KERAS_GRU_INT8_RECIPE, x_calibration
+)
+save_tflite_model(
+  "keras_gru_keras_int8_tflite",
+  keras_gru_keras_int8_tflite,
+  KERAS_GRU_KERAS_INT8_TFLITE_FILE,
+)
+
+
+# ==============================================================================
+# Section 26: Quantize the CustomGRU models with quantize_gru_model()
+#
+# Makes an int8 version of both converted CustomGRU models,
+# custom_gru_concrete_tflite and custom_gru_keras_tflite (Section 10), with
+# quantize_gru_model() from build_test_models.py, next to this script, and saves
+# each to its own file in /tmp (CUSTOM_GRU_CONCRETE_INT8_TFLITE_FILE,
+# CUSTOM_GRU_KERAS_INT8_TFLITE_FILE). It rewrites the "tflm.gru" operations in
+# the int8 format of the "tflm.gru" kernels, so the layers must be fused (FUSED,
+# Section 1). The converter and the LiteRT quantizer do not know that format.
+#
+# gru_layer_states(), also from build_test_models.py, computes the hidden states
+# of each layer for the calibration samples of Section 25. Their smallest and
+# largest value give the scale of that layer's hidden states.
+# ==============================================================================
+
+custom_gru_state_ranges = [
+  (states.min(), states.max())
+  for states in build_test_models.gru_layer_states(
+    custom_gru_model, x_calibration
+  )
+]
+calibration_input_range = (x_calibration.min(), x_calibration.max())
+
+custom_gru_concrete_int8_tflite = build_test_models.quantize_gru_model(
+  custom_gru_concrete_tflite, calibration_input_range, custom_gru_state_ranges
+)
+save_tflite_model(
+  "custom_gru_concrete_int8_tflite",
+  custom_gru_concrete_int8_tflite,
+  CUSTOM_GRU_CONCRETE_INT8_TFLITE_FILE,
+)
+custom_gru_keras_int8_tflite = build_test_models.quantize_gru_model(
+  custom_gru_keras_tflite, calibration_input_range, custom_gru_state_ranges
+)
+save_tflite_model(
+  "custom_gru_keras_int8_tflite",
+  custom_gru_keras_int8_tflite,
+  CUSTOM_GRU_KERAS_INT8_TFLITE_FILE,
+)
+
+
+# ==============================================================================
+# Section 27: Run the int8 models with the LiteRT interpreter
+#
+# Runs the four int8 models of Sections 25 and 26 on the test data x_test
+# (Section 6) with run_with_litert() (Section 2), and prints a table like that
+# of Sections 15 to 18. Each model is compared with the predictions of the Keras
+# model it was made from (Section 9), which are float32, so the differences are
+# the total effect of quantization.
+# ==============================================================================
+
+# (model name, int8 model, name of the Keras predictions, Keras predictions)
+int8_models = (
+  (
+    "custom_gru_concrete_int8_tflite",
+    custom_gru_concrete_int8_tflite,
+    "custom_gru_predictions",
+    custom_gru_predictions,
+  ),
+  (
+    "keras_gru_concrete_int8_tflite",
+    keras_gru_concrete_int8_tflite,
+    "keras_gru_predictions",
+    keras_gru_predictions,
+  ),
+  (
+    "custom_gru_keras_int8_tflite",
+    custom_gru_keras_int8_tflite,
+    "custom_gru_predictions",
+    custom_gru_predictions,
+  ),
+  (
+    "keras_gru_keras_int8_tflite",
+    keras_gru_keras_int8_tflite,
+    "keras_gru_predictions",
+    keras_gru_predictions,
+  ),
+)
+
+print_interpreter_comparison_header()
+for model_name, int8_model, predictions_name, predictions in int8_models:
+  print_interpreter_comparison(
+    interpreter_name="LiteRT",
+    tflite_model_name=model_name,
+    input_data_name="x_test",
+    interpreter_outputs=run_with_litert(int8_model, x_test),
+    predictions_name=predictions_name,
+    predictions=predictions,
+  )
+
+
+# ==============================================================================
+# Section 28: Run the int8 models with the TFLM interpreter
+#
+# Runs the same four int8 models as Section 27 on x_test, but with
+# run_with_tflm() (Section 2), and prints the same table for TFLM.
+# ==============================================================================
+
+print_interpreter_comparison_header()
+for model_name, int8_model, predictions_name, predictions in int8_models:
+  print_interpreter_comparison(
+    interpreter_name="TFLM",
+    tflite_model_name=model_name,
+    input_data_name="x_test",
+    interpreter_outputs=run_with_tflm(model_name, int8_model, x_test),
+    predictions_name=predictions_name,
+    predictions=predictions,
+  )

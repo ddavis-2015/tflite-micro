@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 
@@ -150,20 +151,52 @@ GruOptions MakeOptions(int activation, int recurrent_activation,
   return options;
 }
 
-// Runs the GRU kernel on the test data with the given custom options.
+constexpr int kInputsSize = 6;
+constexpr int kOutputsSize = 2;
+constexpr int kTensorsSize = kInputsSize + kOutputsSize;
+
+// Indices of the kernel's tensors: its inputs, then its outputs.
+constexpr int kInputIndex = 0;
+constexpr int kInitialStateIndex = 1;
+constexpr int kKernelIndex = 2;
+constexpr int kRecurrentKernelIndex = 3;
+constexpr int kInputBiasIndex = 4;
+constexpr int kRecurrentBiasIndex = 5;
+constexpr int kOutputIndex = 6;
+constexpr int kFinalStateIndex = 7;
+
+// Runs the GRU kernel on tensors, which are in the order of the indices above,
+// with the given custom options. Returns the status of InitAndPrepare(), or of
+// Invoke() if preparation succeeded.
+TfLiteStatus RunGruTensors(const char* options, size_t options_size,
+                           TfLiteTensor* tensors) {
+  int inputs_array_data[] = {kInputsSize, 0, 1, 2, 3, 4, 5};
+  TfLiteIntArray* inputs_array = IntArrayFromInts(inputs_array_data);
+  int outputs_array_data[] = {kOutputsSize, 6, 7};
+  TfLiteIntArray* outputs_array = IntArrayFromInts(outputs_array_data);
+
+  const TFLMRegistration registration = Register_GRU();
+  micro::KernelRunner runner(registration, tensors, kTensorsSize, inputs_array,
+                             outputs_array,
+                             /*builtin_data=*/nullptr);
+
+  const TfLiteStatus status = runner.InitAndPrepare(options, options_size);
+  if (status != kTfLiteOk) {
+    return status;
+  }
+  return runner.Invoke();
+}
+
+// Runs the GRU kernel on the float32 test data with the given custom options.
 // output_dims_data is the shape of output 0; the final state is written to
 // final_state_data. With batch_size 1, only the first batch of the test data is
-// used. Returns the status of InitAndPrepare(), or of Invoke() if preparation
-// succeeded.
+// used. Returns the status of RunGruTensors().
 TfLiteStatus RunGru(const char* options, size_t options_size,
                     int* output_dims_data, float* output_data,
                     float* final_state_data, int batch_size = 2) {
   int input_dims_data[] = {3, batch_size, 3, 2};
   int state_dims_data[] = {2, batch_size, 2};
-  constexpr int inputs_size = 6;
-  constexpr int outputs_size = 2;
-  constexpr int tensors_size = inputs_size + outputs_size;
-  TfLiteTensor tensors[tensors_size] = {
+  TfLiteTensor tensors[kTensorsSize] = {
       CreateTensor(kInputData, IntArrayFromInts(input_dims_data)),
       CreateTensor(kInitialStateData, IntArrayFromInts(state_dims_data)),
       CreateTensor(kKernelData, IntArrayFromInts(kKernelDims)),
@@ -174,22 +207,7 @@ TfLiteStatus RunGru(const char* options, size_t options_size,
       CreateTensor(output_data, IntArrayFromInts(output_dims_data)),
       CreateTensor(final_state_data, IntArrayFromInts(state_dims_data)),
   };
-
-  int inputs_array_data[] = {6, 0, 1, 2, 3, 4, 5};
-  TfLiteIntArray* inputs_array = IntArrayFromInts(inputs_array_data);
-  int outputs_array_data[] = {2, 6, 7};
-  TfLiteIntArray* outputs_array = IntArrayFromInts(outputs_array_data);
-
-  const TFLMRegistration registration = Register_GRU();
-  micro::KernelRunner runner(registration, tensors, tensors_size, inputs_array,
-                             outputs_array,
-                             /*builtin_data=*/nullptr);
-
-  const TfLiteStatus status = runner.InitAndPrepare(options, options_size);
-  if (status != kTfLiteOk) {
-    return status;
-  }
-  return runner.Invoke();
+  return RunGruTensors(options, options_size, tensors);
 }
 
 // Runs the GRU kernel with the custom options for the Keras defaults.
@@ -222,6 +240,144 @@ void TestGruSettings(int activation, int recurrent_activation, bool reset_after,
                   final_state_data[b * 2 + u], kTolerance);
     }
   }
+}
+
+// The int8 test layer: the test data above, quantized as a TFLite converter
+// would.
+//   - input: values in [-1.375, 1.375], so scale 2.75 / 255 and zero point 0
+//     (-0.5 rounded).
+//   - states and output: the range of the initial state and the expected
+//     outputs, extended to include 0, mapped to [-128, 127].
+//   - weights: the largest absolute values, 0.4 and 0.5, mapped to 127.
+//   - biases: int32, with the product of the scales of what they are added to.
+// Tests change tensors to make layers that the kernel must reject.
+constexpr float kInt8InputScale = 2.75f / 255.0f;
+constexpr int kInt8InputZeroPoint = 0;
+constexpr float kInt8KernelScale = 0.4f / 127.0f;
+constexpr float kInt8RecurrentKernelScale = 0.5f / 127.0f;
+
+struct Int8Gru {
+  int input_dims[4];
+  int state_dims[3];
+  float state_scale;
+  int state_zero_point;
+  int8_t input[12];
+  int8_t initial_state[4];
+  int8_t kernel[12];
+  int8_t recurrent_kernel[12];
+  int32_t input_bias[6];
+  int32_t recurrent_bias[6];
+  int8_t output[12];
+  int8_t final_state[4];
+  TfLiteTensor tensors[kTensorsSize];
+};
+
+// Sets up gru for a layer whose expected float outputs, with
+// return_sequences=True, are golden_sequence. output_dims_data is the shape of
+// output 0. With batch_size 1, only the first batch of the test data is used.
+void MakeInt8Gru(const float* golden_sequence, int* output_dims_data,
+                 Int8Gru* gru, int batch_size = 2) {
+  const int input_dims[] = {3, batch_size, 3, 2};
+  std::copy(input_dims, input_dims + 4, gru->input_dims);
+  const int state_dims[] = {2, batch_size, 2};
+  std::copy(state_dims, state_dims + 3, gru->state_dims);
+
+  float min = 0.0f;
+  float max = 0.0f;
+  for (int i = 0; i < batch_size * 2; ++i) {
+    min = std::min(min, kInitialStateData[i]);
+    max = std::max(max, kInitialStateData[i]);
+  }
+  for (int i = 0; i < batch_size * 3 * 2; ++i) {
+    min = std::min(min, golden_sequence[i]);
+    max = std::max(max, golden_sequence[i]);
+  }
+  gru->state_scale = ScaleFromMinMax<int8_t>(min, max);
+  gru->state_zero_point = ZeroPointFromMinMax<int8_t>(min, max);
+
+  TfLiteTensor* tensors = gru->tensors;
+  tensors[kInputIndex] = CreateQuantizedTensor(
+      kInputData, gru->input, IntArrayFromInts(gru->input_dims),
+      kInt8InputScale, kInt8InputZeroPoint);
+  tensors[kInitialStateIndex] = CreateQuantizedTensor(
+      kInitialStateData, gru->initial_state, IntArrayFromInts(gru->state_dims),
+      gru->state_scale, gru->state_zero_point);
+  tensors[kKernelIndex] =
+      CreateQuantizedTensor(kKernelData, gru->kernel,
+                            IntArrayFromInts(kKernelDims), kInt8KernelScale, 0);
+  tensors[kRecurrentKernelIndex] = CreateQuantizedTensor(
+      kRecurrentKernelData, gru->recurrent_kernel,
+      IntArrayFromInts(kRecurrentKernelDims), kInt8RecurrentKernelScale, 0);
+  tensors[kInputBiasIndex] = CreateQuantizedBiasTensor(
+      kInputBiasData, gru->input_bias, IntArrayFromInts(kBiasDims),
+      kInt8InputScale, kInt8KernelScale);
+  tensors[kRecurrentBiasIndex] = CreateQuantizedBiasTensor(
+      kRecurrentBiasData, gru->recurrent_bias, IntArrayFromInts(kBiasDims),
+      gru->state_scale, kInt8RecurrentKernelScale);
+  tensors[kOutputIndex] =
+      CreateQuantizedTensor(gru->output, IntArrayFromInts(output_dims_data),
+                            gru->state_scale, gru->state_zero_point);
+  tensors[kFinalStateIndex] =
+      CreateQuantizedTensor(gru->final_state, IntArrayFromInts(gru->state_dims),
+                            gru->state_scale, gru->state_zero_point);
+}
+
+// Largest difference allowed between an int8 output and the float output of
+// keras.layers.GRU, in quantization steps of the output. Rounding the output
+// accounts for 0.5. The rest is the error of quantizing the inputs and the
+// weights, and that of the previous time steps. gru_helper_test.cc checks each
+// time step alone, with a tighter limit.
+constexpr float kInt8ToleranceSteps = 1.5f;
+
+// Checks size int8 values against the expected float values.
+void ExpectInt8Near(const Int8Gru& gru, const float* golden,
+                    const int8_t* actual, int size) {
+  for (int i = 0; i < size; ++i) {
+    EXPECT_NEAR(golden[i] / gru.state_scale,
+                static_cast<float>(actual[i] - gru.state_zero_point),
+                kInt8ToleranceSteps);
+  }
+}
+
+// The int8 version of TestGruSettings(), for return_sequences true and false.
+// The expected outputs are those of the float layer in Keras: the int8 outputs
+// should be as close to them as the quantization allows.
+void TestInt8GruSettings(int activation, int recurrent_activation,
+                         bool reset_after, const float* golden_sequence,
+                         int batch_size = 2) {
+  const GruOptions options =
+      MakeOptions(activation, recurrent_activation, reset_after);
+  float golden_final_state[4];
+  for (int b = 0; b < batch_size; ++b) {
+    for (int u = 0; u < 2; ++u) {
+      golden_final_state[b * 2 + u] = golden_sequence[(b * 3 + 2) * 2 + u];
+    }
+  }
+
+  int sequence_dims[] = {3, batch_size, 3, 2};
+  Int8Gru gru;
+  MakeInt8Gru(golden_sequence, sequence_dims, &gru, batch_size);
+  ASSERT_EQ(kTfLiteOk, RunGruTensors(options.data, kOptionsSize, gru.tensors));
+  ExpectInt8Near(gru, golden_sequence, gru.output, batch_size * 3 * 2);
+  ExpectInt8Near(gru, golden_final_state, gru.final_state, batch_size * 2);
+
+  int last_output_dims[] = {2, batch_size, 2};
+  MakeInt8Gru(golden_sequence, last_output_dims, &gru, batch_size);
+  ASSERT_EQ(kTfLiteOk, RunGruTensors(options.data, kOptionsSize, gru.tensors));
+  ExpectInt8Near(gru, golden_final_state, gru.output, batch_size * 2);
+  ExpectInt8Near(gru, golden_final_state, gru.final_state, batch_size * 2);
+}
+
+// Runs the int8 test layer with the Keras defaults, after change has modified
+// its tensors.
+template <typename Change>
+TfLiteStatus RunChangedInt8Gru(Change change, bool reset_after = true) {
+  const GruOptions options =
+      MakeOptions(kTfLiteActTanh, kTfLiteActSigmoid, reset_after);
+  Int8Gru gru;
+  MakeInt8Gru(kGoldenSequence, kSequenceDims, &gru);
+  change(gru.tensors);
+  return RunGruTensors(options.data, kOptionsSize, gru.tensors);
 }
 
 }  // namespace
@@ -279,6 +435,141 @@ TEST(GruTest, BatchSizeOneFloat) {
   for (int i = 0; i < 2; ++i) {
     EXPECT_NEAR(tflite::testing::kGoldenFinalState[i], final_state_data[i],
                 tflite::testing::kTolerance);
+  }
+}
+
+TEST(GruTest, DefaultsInt8) {
+  tflite::testing::TestInt8GruSettings(kTfLiteActTanh, kTfLiteActSigmoid,
+                                       /*reset_after=*/true,
+                                       tflite::testing::kGoldenSequence);
+}
+
+TEST(GruTest, BatchSizeOneInt8) {
+  tflite::testing::TestInt8GruSettings(kTfLiteActTanh, kTfLiteActSigmoid,
+                                       /*reset_after=*/true,
+                                       tflite::testing::kGoldenSequence,
+                                       /*batch_size=*/1);
+}
+
+TEST(GruTest, ResetBeforeInt8) {
+  tflite::testing::TestInt8GruSettings(kTfLiteActTanh, kTfLiteActSigmoid,
+                                       /*reset_after=*/false,
+                                       tflite::testing::kGoldenResetBefore);
+}
+
+TEST(GruTest, SigmoidTanhActivationsInt8) {
+  tflite::testing::TestInt8GruSettings(kTfLiteActSigmoid, kTfLiteActTanh,
+                                       /*reset_after=*/true,
+                                       tflite::testing::kGoldenSigmoidTanh);
+}
+
+TEST(GruTest, ReluLinearActivationsInt8) {
+  tflite::testing::TestInt8GruSettings(kTfLiteActRelu, kTfLiteActNone,
+                                       /*reset_after=*/false,
+                                       tflite::testing::kGoldenReluLinear);
+}
+
+// Every tensor must be float32, or int8 with int32 biases. In particular, the
+// kernel does not support float32 layers with int8 weights.
+TEST(GruTest, UnsupportedTypesFail) {
+  // The layer that the cases below change is accepted.
+  ASSERT_EQ(kTfLiteOk,
+            tflite::testing::RunChangedInt8Gru([](TfLiteTensor*) {}));
+
+  for (int i = 0; i < tflite::testing::kTensorsSize; ++i) {
+    // Each tensor in turn has a type that no tensor can have, and then one that
+    // only the others can have.
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].type = kTfLiteInt16;
+              }));
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].type = kTfLiteFloat32;
+              }));
+  }
+}
+
+// The int8 computation assumes these relations between the scales and zero
+// points, so a model that does not follow them would give wrong results if it
+// was not rejected.
+TEST(GruTest, UnsupportedQuantizationFails) {
+  // The outputs must have the same quantization as the initial state.
+  for (const int i :
+       {tflite::testing::kInitialStateIndex, tflite::testing::kOutputIndex,
+        tflite::testing::kFinalStateIndex}) {
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].params.scale *= 1.01f;
+              }));
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].params.zero_point += 1;
+              }));
+  }
+  // The weights and the biases must have zero point 0.
+  for (const int i :
+       {tflite::testing::kKernelIndex, tflite::testing::kRecurrentKernelIndex,
+        tflite::testing::kInputBiasIndex,
+        tflite::testing::kRecurrentBiasIndex}) {
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].params.zero_point = 1;
+              }));
+  }
+  // The scales of the biases must be those of the matrix multiplies.
+  for (const int i : {tflite::testing::kInputBiasIndex,
+                      tflite::testing::kRecurrentBiasIndex}) {
+    EXPECT_EQ(kTfLiteError,
+              tflite::testing::RunChangedInt8Gru([i](TfLiteTensor* tensors) {
+                tensors[i].params.scale *= 1.01f;
+              }));
+  }
+  // An int8 tensor without quantization has scale 0. The input bias, whose
+  // scale is a product with that of the input, is made to match, so that the
+  // input is the reason.
+  EXPECT_EQ(kTfLiteError,
+            tflite::testing::RunChangedInt8Gru([](TfLiteTensor* tensors) {
+              tensors[tflite::testing::kInputIndex].params = {};
+              tensors[tflite::testing::kInputBiasIndex].params = {};
+            }));
+}
+
+// Without reset_after the recurrent bias is not used, so its quantization does
+// not matter.
+TEST(GruTest, UnusedRecurrentBiasQuantizationIsIgnored) {
+  EXPECT_EQ(kTfLiteOk,
+            tflite::testing::RunChangedInt8Gru(
+                [](TfLiteTensor* tensors) {
+                  tensors[tflite::testing::kRecurrentBiasIndex].params = {};
+                },
+                /*reset_after=*/false));
+}
+
+// A tensor with one scale per channel is rejected, and one that lists a single
+// scale is not, which is how tensors with per-tensor quantization are read from
+// a model.
+TEST(GruTest, PerChannelQuantizationFails) {
+  for (int i = 0; i < tflite::testing::kTensorsSize; ++i) {
+    for (const int channels : {1, 2}) {
+      // The first element of each array is its size.
+      float scales[3] = {static_cast<float>(channels)};
+      int zero_points[3] = {channels};
+      TfLiteAffineQuantization quantization = {};
+      const TfLiteStatus status =
+          tflite::testing::RunChangedInt8Gru([&](TfLiteTensor* tensors) {
+            for (int c = 1; c <= channels; ++c) {
+              scales[c] = tensors[i].params.scale;
+              zero_points[c] = tensors[i].params.zero_point;
+            }
+            quantization.scale = tflite::testing::FloatArrayFromFloats(scales);
+            quantization.zero_point =
+                tflite::testing::IntArrayFromInts(zero_points);
+            tensors[i].quantization = {kTfLiteAffineQuantization,
+                                       &quantization};
+          });
+      EXPECT_EQ(channels == 1 ? kTfLiteOk : kTfLiteError, status);
+    }
   }
 }
 

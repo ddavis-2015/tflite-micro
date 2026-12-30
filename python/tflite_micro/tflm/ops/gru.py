@@ -56,8 +56,8 @@ sigmoid and tanh activations, so a fused layer accepts only those.
 fused is saved in the layer's config, so a model saved and loaded again
 keeps it.
 
-The layer is used by python/tflite_micro/tflm/ops/gru-notebook.py. Converted
-models with "tflm.gru" operations run with the TFLM kernel
+The layer is used by gru-notebook.py and build_test_models.py, next to this
+file. Converted models with "tflm.gru" operations run with the TFLM kernel
 (tensorflow/lite/micro/kernels/gru.cc) and the LiteRT plugin kernel
 (python/tflite_micro/tflm/lite/kernels/gru.cc).
 
