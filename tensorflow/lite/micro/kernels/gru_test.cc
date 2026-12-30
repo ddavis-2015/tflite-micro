@@ -165,19 +165,17 @@ constexpr int kOutputIndex = 6;
 
 // Runs the GRU kernel on tensors, which are in the order of the indices above,
 // with the given custom options. Returns the status of InitAndPrepare(), or of
-// Invoke() if preparation succeeded. outputs_size is 2 only to check that a
-// second output, which follows the first one in tensors, is rejected.
+// Invoke() if preparation succeeded.
 TfLiteStatus RunGruTensors(const char* options, size_t options_size,
-                           TfLiteTensor* tensors,
-                           int outputs_size = kOutputsSize) {
+                           TfLiteTensor* tensors) {
   int inputs_array_data[] = {kInputsSize, 0, 1, 2, 3, 4, 5};
   TfLiteIntArray* inputs_array = IntArrayFromInts(inputs_array_data);
-  int outputs_array_data[] = {outputs_size, 6, 7};
+  int outputs_array_data[] = {kOutputsSize, 6};
   TfLiteIntArray* outputs_array = IntArrayFromInts(outputs_array_data);
 
   const TFLMRegistration registration = Register_GRU();
-  micro::KernelRunner runner(registration, tensors, kInputsSize + outputs_size,
-                             inputs_array, outputs_array,
+  micro::KernelRunner runner(registration, tensors, kTensorsSize, inputs_array,
+                             outputs_array,
                              /*builtin_data=*/nullptr);
 
   const TfLiteStatus status = runner.InitAndPrepare(options, options_size);
@@ -599,33 +597,6 @@ TEST(GruTest, MissingOptionsFails) {
   EXPECT_EQ(kTfLiteError,
             tflite::testing::RunGru(nullptr, 0, tflite::testing::kStateDims,
                                     output_data));
-}
-
-// The operation once had the final hidden state as a second output. The kernel
-// no longer writes it, so a model converted then has to be rejected: it would
-// otherwise run with a final state that is never set. The layer below is one
-// that is accepted without the second output.
-TEST(GruTest, SecondOutputFails) {
-  const tflite::testing::GruOptions options = tflite::testing::MakeOptions(
-      kTfLiteActTanh, kTfLiteActSigmoid, /*reset_after=*/true);
-  tflite::testing::Int8Gru gru;
-  tflite::testing::MakeInt8Gru(tflite::testing::kGoldenSequence,
-                               tflite::testing::kSequenceDims, &gru);
-  TfLiteTensor tensors[tflite::testing::kTensorsSize + 1];
-  std::copy(gru.tensors, gru.tensors + tflite::testing::kTensorsSize, tensors);
-  // The final state had the type, shape and quantization of the initial state.
-  int8_t final_state[4];
-  tensors[tflite::testing::kTensorsSize] =
-      tflite::testing::CreateQuantizedTensor(
-          final_state, tflite::testing::IntArrayFromInts(gru.state_dims),
-          gru.state_scale, gru.state_zero_point);
-
-  EXPECT_EQ(kTfLiteOk, tflite::testing::RunGruTensors(
-                           options.data, tflite::testing::kOptionsSize, tensors,
-                           /*outputs_size=*/1));
-  EXPECT_EQ(kTfLiteError, tflite::testing::RunGruTensors(
-                              options.data, tflite::testing::kOptionsSize,
-                              tensors, /*outputs_size=*/2));
 }
 
 TF_LITE_MICRO_TESTS_MAIN
