@@ -17,6 +17,7 @@ from litert_quantizer.utils.qsv_utils import min_max_update
 from tflite_micro.python.tflite_micro import runtime as tflm_runtime
 from tflite_micro.python.tflite_micro.tflm.ops import (
   build_test_models,
+  gru_litert_quantizer,
   gru_quant_test,
 )
 from tflite_micro.python.tflite_micro.tflm.ops.gru import (
@@ -78,14 +79,22 @@ KERAS_GRU_CONCRETE_TFLITE_FILE = "/tmp/keras_gru_concrete.tflite"
 KERAS_GRU_KERAS_TFLITE_FILE = "/tmp/keras_gru_keras.tflite"
 
 # Fixed files in /tmp that the int8 versions of the four converted models are
-# saved to (Sections 25 and 26), also named after the variables that hold them.
+# saved to (Sections 25 to 27), also named after the variables that hold them.
+# There are two of each CustomGRU model: "litert" in the name means that it was
+# quantized with the LiteRT quantizer.
 CUSTOM_GRU_CONCRETE_INT8_TFLITE_FILE = "/tmp/custom_gru_concrete_int8.tflite"
 CUSTOM_GRU_KERAS_INT8_TFLITE_FILE = "/tmp/custom_gru_keras_int8.tflite"
+CUSTOM_GRU_CONCRETE_LITERT_INT8_TFLITE_FILE = (
+  "/tmp/custom_gru_concrete_litert_int8.tflite"
+)
+CUSTOM_GRU_KERAS_LITERT_INT8_TFLITE_FILE = (
+  "/tmp/custom_gru_keras_litert_int8.tflite"
+)
 KERAS_GRU_CONCRETE_INT8_TFLITE_FILE = "/tmp/keras_gru_concrete_int8.tflite"
 KERAS_GRU_KERAS_INT8_TFLITE_FILE = "/tmp/keras_gru_keras_int8.tflite"
 
 # Number of training samples used to find the range of values that the int8
-# scales of the quantized models must cover (Sections 25 and 26).
+# scales of the quantized models must cover (Sections 25 to 27).
 NUM_CALIBRATION_SAMPLES = 256
 
 # How the LiteRT quantizer turns a float32 operation into an int8 one, as an
@@ -161,6 +170,35 @@ KERAS_GRU_INT8_RECIPE = [
   },
 ]
 
+# The LiteRT quantizer's recipe for the CustomGRU models (Section 27), in the
+# same format. These models have no loops, so everything is quantized: the
+# "tflm.gru" operations, and the input and output of the model.
+#
+# "skip_checks" is needed because INT8_OP_CONFIG is not in the quantizer's list
+# of what custom operations support, so it would refuse the rule. It is right
+# for "tflm.gru" because gru_litert_quantizer.py tells the quantizer which scale
+# each of the operation's tensors gets.
+CUSTOM_GRU_INT8_RECIPE = [
+  {
+    "regex": ".*",
+    "operation": "CUSTOM_OP",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": {**INT8_OP_CONFIG, "skip_checks": True},
+  },
+  {
+    "regex": ".*",
+    "operation": "INPUT",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": INT8_OP_CONFIG,
+  },
+  {
+    "regex": ".*",
+    "operation": "OUTPUT",
+    "algorithm_key": "min_max_uniform_quantize",
+    "op_config": INT8_OP_CONFIG,
+  },
+]
+
 # Passed as fused= to the CustomGRU layers of the example model (Section 4),
 # the only place it is read. When True, the part of each CustomGRU layer that
 # loops over the time steps (gru.py, Section 3) is wrapped in a tf.function
@@ -172,7 +210,8 @@ KERAS_GRU_INT8_RECIPE = [
 # importing gru.py loads, and the TFLM runs (Sections 19 and 21) from TFLM's
 # own GRU kernel (tensorflow/lite/micro/kernels/gru.cc), which the TFLM Python
 # interpreter registers.
-# FUSED must be True for Section 26, which quantizes "tflm.gru" operations.
+# FUSED must be True for Sections 26 and 27, which quantize "tflm.gru"
+# operations.
 FUSED = True
 
 # Parameters given to every GRU layer of the example models. These are the
@@ -224,16 +263,18 @@ KERAS_BATCH_SIZE = (
 #   - quantize_to_int8() and dequantize_from_int8(): convert the inputs and
 #     outputs of int8 models, for run_with_litert() and run_with_tflm().
 #   - run_with_litert(): runs a converted model with the LiteRT interpreter
-#     (Sections 15 to 18 and 27).
+#     (Sections 15 to 18 and 28).
 #   - run_with_tflm(): runs a converted model with the TFLM interpreter
-#     (Sections 19 to 22 and 28).
+#     (Sections 19 to 22 and 29).
 #   - quantize_with_litert_quantizer(): quantizes a converted model to int8 with
 #     the LiteRT quantizer (Section 25).
+#   - quantize_custom_gru_with_litert_quantizer(): does the same for a model of
+#     "tflm.gru" operations (Section 27).
 #   - save_tflite_model(): saves a converted model to a file.
 #   - print_interpreter_comparison_header() and
 #     print_interpreter_comparison(): print the column headings and one row
 #     of a table of the differences between an interpreter's outputs and
-#     Keras predictions (Sections 15 to 22, 27 and 28).
+#     Keras predictions (Sections 15 to 22, 28 and 29).
 # The helpers read only the Section 1 globals; anything created by a later
 # section (the random number generator, the data sets) is passed to them as
 # an argument.
@@ -652,16 +693,36 @@ def quantize_with_litert_quantizer(tflite_model, recipe, calibration_inputs):
   return bytes(result.quantized_model)
 
 
+def quantize_custom_gru_with_litert_quantizer(tflite_model, calibration_inputs):
+  """Quantizes a converted CustomGRU model to int8 with the LiteRT quantizer.
+
+  Calls quantize_with_litert_quantizer() with CUSTOM_GRU_INT8_RECIPE, while the
+  interpreters that the quantizer creates can run "tflm.gru" operations.
+
+  Args:
+    tflite_model: a float32 TFLite flatbuffer, as bytes, whose operations are
+      all "tflm.gru".
+    calibration_inputs: the samples to run, as for run_in_batches().
+
+  Returns:
+    The quantized TFLite flatbuffer, as bytes.
+  """
+  with gru_litert_quantizer.interpreter_with_tflm_gru():
+    return quantize_with_litert_quantizer(
+      tflite_model, CUSTOM_GRU_INT8_RECIPE, calibration_inputs
+    )
+
+
 def format_comparison_row(
   interpreter, model, input_data, predictions, outputs, max_diff, mean_diff
 ):
   """Formats one row of the interpreter comparison table as aligned columns.
 
   The text columns are left-aligned and the numeric columns right-aligned, in
-  widths that fit the names used in Sections 15 to 22, 27 and 28.
+  widths that fit the names used in Sections 15 to 22, 28 and 29.
   """
   return (
-    f"{interpreter:<13}{model:<32}{input_data:<8}{predictions:<24}"
+    f"{interpreter:<13}{model:<40}{input_data:<8}{predictions:<24}"
     f"{outputs:>8}{max_diff:>14}{mean_diff:>14}"
   )
 
@@ -1254,12 +1315,12 @@ gru_quant_test.test_unsupported_models(unsupported_test_models)
 #
 # The GRU computation, and the input and output of the model, are int8. The
 # hidden state and the sequences that pass between the layers are float32, and
-# are converted at every time step. The Section 26 models are int8 throughout,
-# so the sizes and speeds of the two are not directly comparable.
+# are converted at every time step. The models of Sections 26 and 27 are int8
+# throughout, so the sizes and speeds of the two are not directly comparable.
 #
 # The scales are chosen from the first NUM_CALIBRATION_SAMPLES training samples,
-# here and in Section 26. The test data is not used for it, so that the
-# comparisons of Sections 27 and 28 include any values outside those ranges.
+# here and in Sections 26 and 27. The test data is not used for it, so that the
+# comparisons of Sections 28 and 29 include any values outside those ranges.
 # ==============================================================================
 
 x_calibration = x_train[:NUM_CALIBRATION_SAMPLES]
@@ -1291,7 +1352,8 @@ save_tflite_model(
 # each to its own file in /tmp (CUSTOM_GRU_CONCRETE_INT8_TFLITE_FILE,
 # CUSTOM_GRU_KERAS_INT8_TFLITE_FILE). It rewrites the "tflm.gru" operations in
 # the int8 format of the "tflm.gru" kernels, so the layers must be fused (FUSED,
-# Section 1). The converter and the LiteRT quantizer do not know that format.
+# Section 1). The converter does not know that format. Section 27 quantizes the
+# same models with the LiteRT quantizer.
 #
 # gru_layer_states(), also from build_test_models.py, computes the hidden states
 # of each layer for the calibration samples of Section 25. Their smallest and
@@ -1325,9 +1387,53 @@ save_tflite_model(
 
 
 # ==============================================================================
-# Section 27: Run the int8 models with the LiteRT interpreter
+# Section 27: Quantize the CustomGRU models with the LiteRT quantizer
 #
-# Runs the four int8 models of Sections 25 and 26 on the test data x_test
+# Makes a second int8 version of both converted CustomGRU models,
+# custom_gru_concrete_tflite and custom_gru_keras_tflite (Section 10), with
+# quantize_custom_gru_with_litert_quantizer() (Section 2), and saves each to its
+# own file in /tmp (CUSTOM_GRU_CONCRETE_LITERT_INT8_TFLITE_FILE,
+# CUSTOM_GRU_KERAS_LITERT_INT8_TFLITE_FILE). As in Section 26, the layers must
+# be fused (FUSED, Section 1).
+#
+# The LiteRT quantizer does not support custom operations that it does not know.
+# gru_litert_quantizer.py, next to this script, adds what it needs for
+# "tflm.gru": the kernel, to run the model on the calibration samples of Section
+# 25, and the int8 format of the operation's tensors.
+#
+# The models have the same format as those of Section 26. What differs is where
+# the scale of the hidden states comes from. Here it is the range that the
+# quantizer sees, which is that of the operation's output. For the last layer,
+# that is only the hidden state after the last time step. Hidden states of the
+# earlier time steps that are outside that range are limited to its ends, which
+# can make the results less accurate. Section 26 uses the range of the hidden
+# states of all time steps.
+# ==============================================================================
+
+custom_gru_concrete_litert_int8_tflite = (
+  quantize_custom_gru_with_litert_quantizer(
+    custom_gru_concrete_tflite, x_calibration
+  )
+)
+save_tflite_model(
+  "custom_gru_concrete_litert_int8_tflite",
+  custom_gru_concrete_litert_int8_tflite,
+  CUSTOM_GRU_CONCRETE_LITERT_INT8_TFLITE_FILE,
+)
+custom_gru_keras_litert_int8_tflite = quantize_custom_gru_with_litert_quantizer(
+  custom_gru_keras_tflite, x_calibration
+)
+save_tflite_model(
+  "custom_gru_keras_litert_int8_tflite",
+  custom_gru_keras_litert_int8_tflite,
+  CUSTOM_GRU_KERAS_LITERT_INT8_TFLITE_FILE,
+)
+
+
+# ==============================================================================
+# Section 28: Run the int8 models with the LiteRT interpreter
+#
+# Runs the six int8 models of Sections 25 to 27 on the test data x_test
 # (Section 6) with run_with_litert() (Section 2), and prints a table like that
 # of Sections 15 to 18. Each model is compared with the predictions of the Keras
 # model it was made from (Section 9), which are float32, so the differences are
@@ -1343,6 +1449,12 @@ int8_models = (
     custom_gru_predictions,
   ),
   (
+    "custom_gru_concrete_litert_int8_tflite",
+    custom_gru_concrete_litert_int8_tflite,
+    "custom_gru_predictions",
+    custom_gru_predictions,
+  ),
+  (
     "keras_gru_concrete_int8_tflite",
     keras_gru_concrete_int8_tflite,
     "keras_gru_predictions",
@@ -1351,6 +1463,12 @@ int8_models = (
   (
     "custom_gru_keras_int8_tflite",
     custom_gru_keras_int8_tflite,
+    "custom_gru_predictions",
+    custom_gru_predictions,
+  ),
+  (
+    "custom_gru_keras_litert_int8_tflite",
+    custom_gru_keras_litert_int8_tflite,
     "custom_gru_predictions",
     custom_gru_predictions,
   ),
@@ -1375,9 +1493,9 @@ for model_name, int8_model, predictions_name, predictions in int8_models:
 
 
 # ==============================================================================
-# Section 28: Run the int8 models with the TFLM interpreter
+# Section 29: Run the int8 models with the TFLM interpreter
 #
-# Runs the same four int8 models as Section 27 on x_test, but with
+# Runs the same six int8 models as Section 28 on x_test, but with
 # run_with_tflm() (Section 2), and prints the same table for TFLM.
 # ==============================================================================
 

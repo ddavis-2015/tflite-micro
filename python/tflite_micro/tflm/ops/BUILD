@@ -13,6 +13,7 @@ tflm_py_binary(
         "build_test_models.py",
         "gru.py",
         "gru-notebook.py",
+        "gru_litert_quantizer.py",
         "gru_quant_test.py",
     ],
     # The "tflm.gru" LiteRT kernel plugin, loaded by gru.py when it is imported.
