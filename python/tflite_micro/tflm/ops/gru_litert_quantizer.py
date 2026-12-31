@@ -36,13 +36,19 @@ example:
     ... calibrate and quantize as for any other model ...
 
 Upgrading litert-quantizer: this was written for version 0.13.0, the one in
-gru_notebook_requirements.in. Registering a function for an operation is part
-of the package's interface (algorithm_manager.register_quantized_op()), but
-these are not, and could change without notice:
+gru_notebook_requirements.in. It uses these parts of the package, which the
+package's documentation does not mention and which could change without notice:
   - default_policy.QUANTIZABLE_CUSTOM_OPS, the list of the custom operations
     that the quantizer does not skip.
   - tfl_interpreter_utils creating every interpreter as tfl.Interpreter(...).
-  - The functions that _materialize_tflm_gru() calls, and its arguments.
+  - algorithm_manager.register_quantized_op(), which registers the functions for
+    an operation. It is clearly meant for adding operations, so it is probably
+    the least likely of these to change.
+  - The functions that _register_tflm_gru() registers and that
+    _materialize_tflm_gru() calls, and the arguments and result of the latter.
+gru-notebook.py uses one more, in the calibration for this package:
+  - qsv_utils.min_max_update(), which keeps the smallest and largest value over
+    all samples.
 After an upgrade, check that Section 27 of gru-notebook.py still works and that
 its models are int8, because an operation that the quantizer skips stays
 float32 without an error. Check also whether the package has gained a way to
